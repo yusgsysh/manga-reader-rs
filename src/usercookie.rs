@@ -47,6 +47,13 @@ const COOKIE_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_JAR_COOKIES: usize = 64;
 const SDK_MAX_DOC_BYTES: u64 = 16 * 1024 * 1024;
 
+/// Layout selector cookie understood by E-Hentai and ExHentai list pages.
+/// `dm_2` is the extended display mode, the same value the in-page
+/// `inline_set=dm_e` selector writes (`Set-Cookie: sl=dm_2`). It overrides
+/// the account's saved display mode for anonymous and signed-in sessions.
+const LAYOUT_COOKIE_NAME: &str = "sl";
+const EXTENDED_LAYOUT_COOKIE_VALUE: &str = "dm_2";
+
 /// Validates and normalizes the preferred site. An omitted value picks
 /// e-hentai, which allows anonymous public browsing.
 pub fn normalize_site(site: &str) -> Result<&'static str, String> {
@@ -113,7 +120,17 @@ pub struct CookieJarState {
 }
 
 impl CookieJarState {
-    const KNOWN: [&'static str; 4] = ["ipb_member_id", "ipb_pass_hash", "igneous", "sk"];
+    const KNOWN: [&'static str; 5] = [
+        "ipb_member_id",
+        "ipb_pass_hash",
+        "igneous",
+        "sk",
+        LAYOUT_COOKIE_NAME,
+    ];
+
+    fn fixed_value(name: &str) -> Option<&'static str> {
+        (name == LAYOUT_COOKIE_NAME).then_some(EXTENDED_LAYOUT_COOKIE_VALUE)
+    }
 
     fn from_config(cfg: &CookieConfig) -> Self {
         let mut state = Self::default();
@@ -121,6 +138,7 @@ impl CookieJarState {
         state.set("ipb_pass_hash", &cfg.ipb_pass_hash, None);
         state.set("igneous", &cfg.igneous, None);
         state.set("sk", &cfg.sk, None);
+        state.set(LAYOUT_COOKIE_NAME, EXTENDED_LAYOUT_COOKIE_VALUE, None);
         state
     }
 
@@ -133,16 +151,23 @@ impl CookieJarState {
         if name.is_empty() || !valid_cookie_name(name) {
             return;
         }
-        let value = normalize_cookie_value(value);
-        if value.is_empty() {
-            self.cookies.remove(name);
-            return;
-        }
+        let fixed = Self::fixed_value(name);
+        let value = match fixed {
+            Some(value) => value.to_string(),
+            None => {
+                let value = normalize_cookie_value(value);
+                if value.is_empty() {
+                    self.cookies.remove(name);
+                    return;
+                }
+                value
+            }
+        };
         let now = Instant::now();
         self.prune(now);
         if !self.cookies.contains_key(name) && self.cookies.len() >= MAX_JAR_COOKIES {
-            // Prefer dropping an arbitrary non-seeded cookie; keep the four
-            // session cookies when possible.
+            // Prefer dropping an arbitrary non-seeded cookie; keep the
+            // session and fixed layout cookies when possible.
             let victim = self
                 .cookies
                 .keys()
@@ -154,11 +179,19 @@ impl CookieJarState {
                 return;
             }
         }
-        self.cookies
-            .insert(name.to_string(), StoredCookie { value, expires_at });
+        self.cookies.insert(
+            name.to_string(),
+            StoredCookie {
+                value,
+                expires_at: if fixed.is_some() { None } else { expires_at },
+            },
+        );
     }
 
     fn remove(&mut self, name: &str) -> bool {
+        if Self::fixed_value(name).is_some() {
+            return false;
+        }
         self.cookies.remove(name).is_some()
     }
 
@@ -171,7 +204,7 @@ impl CookieJarState {
             return;
         };
         let name = name.trim();
-        if name.is_empty() || !valid_cookie_name(name) {
+        if name.is_empty() || !valid_cookie_name(name) || Self::fixed_value(name).is_some() {
             return;
         }
         let value = normalize_cookie_value(value);
@@ -993,4 +1026,37 @@ struct SettingRow {
     site: String,
     preferences: serde_json::Value,
     updated_at: Option<DateTime<Utc>>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn jar_pins_extended_layout_cookie() {
+        let mut state = CookieJarState::from_config(&CookieConfig::default());
+        let now = Instant::now();
+        assert_eq!(state.header_value(now).as_deref(), Some("sl=dm_2"));
+
+        state.update_from_set_cookie("sl=dm_1; Max-Age=3600", now);
+        state.set("sl", "dm_0", Some(now + Duration::from_secs(3600)));
+        assert!(!state.remove("sl"));
+        assert_eq!(state.header_value(now).as_deref(), Some("sl=dm_2"));
+        assert_eq!(state.pairs(now), vec![("sl".to_string(), "dm_2".to_string())]);
+    }
+
+    #[test]
+    fn jar_keeps_layout_cookie_with_user_cookie() {
+        let cfg = CookieConfig {
+            ipb_member_id: "1".into(),
+            ipb_pass_hash: "x".into(),
+            ..CookieConfig::default()
+        };
+        let state = CookieJarState::from_config(&cfg);
+        let now = Instant::now();
+        let header = state.header_value(now).expect("cookie header");
+        assert!(header.contains("ipb_member_id=1"));
+        assert!(header.contains("ipb_pass_hash=x"));
+        assert!(header.contains("sl=dm_2"));
+    }
 }
