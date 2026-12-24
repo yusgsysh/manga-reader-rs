@@ -4,7 +4,7 @@
 # 三个文件一起放到 /etc/containers/systemd/，然后：
 #   systemctl daemon-reload
 #   systemctl restart manga-reader.service
-# 端口发布在 manga-reader.pod；出站流量经同一 pod 内的 Cloudflare WARP。
+# 端口发布在 manga-reader.pod；出站流量经同一 pod 内的 MicroWARP。
 #
 # 迁移到单镜像：先停用并删除旧 unit，否则旧的 frontend(Angie) 容器会继续跑：
 #   systemctl disable --now manga-reader-frontend.service
@@ -12,23 +12,23 @@
 #   rm /etc/containers/systemd/manga-reader-{backend,frontend}.container
 #   systemctl daemon-reload
 [Unit]
-# 启动时一并拉起 WARP 客户端（它自己会加入同一个 pod）。
+# 启动时一并拉起 MicroWARP（它自己会加入同一个 pod）。
 Wants=manga-reader-warp.service
 After=manga-reader-warp.service
 
 [Container]
 Image=ghcr.io/yusgsysh/manga-reader-rs:latest
-# 容器组：共享 WARP 所在的 netns；PublishPort 必须写在 manga-reader.pod 里。
+# 容器组：共享 MicroWARP 所在的 netns；PublishPort 必须写在 manga-reader.pod 里。
 Pod=manga-reader.pod
 # 全量配置（数据库驱动、JWT、Metrics、Node Sync 等）
 # 注意：键名必须是 EnvironmentFile=（EnvFile= 非法键，quadlet 会跳过整个 unit）
 # 该值经 podman --env-file 注入：每行须为 KEY=VALUE，且 $ 不做展开
 # NO_PROXY 仍在 .env 中配置（内网 MinIO / 数据库 / 服务名需要绕过代理）
 EnvironmentFile=/root/manga-reader-public/.env
-# 出站统一走同一 pod 内的 WARP：WARP 容器的 gost 在共享 netns 的
-# 127.0.0.1:1080 上提供 HTTP + SOCKS5 代理，后端请求经它进 Cloudflare 隧道。
+# 出站统一走同一 pod 内的 MicroWARP：microsocks 在共享 netns 的
+# 127.0.0.1:1080 上提供 SOCKS5 代理，后端请求经它进 Cloudflare 隧道。
 # 显式覆盖 .env：pod 内看不到宿主的 127.0.0.1:7890 之类代理地址。
-# WARP 掉线时 1080 无监听，请求直接失败，不会静默回退成直连。
+# MicroWARP 未就绪时 1080 无监听，请求直接失败，不会静默回退成直连。
 Environment=HTTP_PROXY=socks5://127.0.0.1:1080
 Environment=HTTPS_PROXY=socks5://127.0.0.1:1080
 # 容器内监听所有接口；宿主侧由 manga-reader.pod 的 PublishPort=127.0.0.1 限制。

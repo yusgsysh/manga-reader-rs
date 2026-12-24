@@ -1,29 +1,41 @@
-# Cloudflare WARP 客户端（官方客户端 + gost），为 manga-reader pod 提供出网出口。
-# 镜像默认以非 root 的 warp 用户运行，entrypoint 通过 sudo 启动 warp-svc、
-# 必要时 mknod，因此需要下面的设备和 capability；不要加
-# NoNewPrivileges=true 或 DropCapability=all，否则无法创建 tun / 改写路由。
+# MicroWARP（内核 WireGuard + microsocks SOCKS5），为 manga-reader pod 提供出网出口。
+# 镜像以 root 运行，需要 NET_ADMIN 创建 wg0/改写路由、SYS_MODULE 按需加载
+# wireguard 模块；不要加 NoNewPrivileges=true 或 DropCapability=all。
 #
 # 验证（在宿主机）：
-#   podman exec manga-reader-warp curl -fsS --socks5-hostname 127.0.0.1:1080 \
-#     https://cloudflare.com/cdn-cgi/trace | grep '^warp='
+#   podman exec manga-reader-warp curl -4 -fsS --socks5 127.0.0.1:1080 \
+#     https://1.1.1.1/cdn-cgi/trace | grep -E '^(warp|ip)='
 # 输出 warp=on / warp=plus 即已走 Cloudflare 出口。
 [Container]
-Image=docker.io/caomingjun/warp:latest
+Image=ghcr.io/ccbkkb/microwarp:latest
 ContainerName=manga-reader-warp
 Pod=manga-reader.pod
-# 等待 WARP daemon 就绪的秒数；机器慢可适当加大。
-Environment=WARP_SLEEP=2
-# WARP+ 授权码（可选）
-#Environment=WARP_LICENSE_KEY=
-# 注册信息持久化。WARP 有注册频率限制，删除该卷会触发重新注册。
-Volume=manga-reader-warp_data:/var/lib/cloudflare-warp
-# WARP 需要 tun 设备在同一 netns 内接管路由。
-AddDevice=/dev/net/tun
+# 仅在 pod netns 的回环监听；1080 不发布到宿主机，因此无需 SOCKS 认证。
+Environment=BIND_ADDR=127.0.0.1
+Environment=BIND_PORT=1080
+# MicroWARP 默认拒绝无认证启动，这里显式放行（仅 pod 内回环可达）。
+Environment=ALLOW_NO_AUTH=1
+# 隧道协议：wireguard（内核 wg0，默认）| masque（usque 用户态，WireGuard 被封时备用）。
+Environment=TUNNEL_PROTOCOL=wireguard
+# 双栈出口；依赖 manga-reader.pod 中设置的 IPv6 sysctl。
+Environment=ENABLE_IPV6=1
+# 可选：自定义 WireGuard 节点（默认使用 wgcf 生成的 Endpoint）。
+#Environment=ENDPOINT_IP=162.159.192.1:4500
+# 可选：首次注册需下载 wgcf，GitHub 访问不通时设置下载代理前缀。
+#Environment=GH_PROXY=
+# 注册信息持久化（WireGuard: /etc/wireguard/wg0.conf；MASQUE: masque-config.json）。
+# WARP 有注册频率限制，删除该卷会触发重新注册。
+Volume=manga-reader-warp_data:/etc/wireguard
 AddCapability=NET_ADMIN
-# Podman 下官方镜像还需要这两个能力（sudo / mknod）。
-AddCapability=MKNOD
-AddCapability=AUDIT_WRITE
+AddCapability=SYS_MODULE
 PidsLimit=256
+# 经 SOCKS 访问 Cloudflare trace，确认隧道真的可用；失败 -> kill 容器 ->
+# Restart=always 拉起，避免隧道掉线但 microsocks 仍在监听。
+HealthCmd=curl -4 -fsS --max-time 10 --socks5 127.0.0.1:1080 https://1.1.1.1/cdn-cgi/trace | grep -q -e warp=on -e warp=plus
+HealthInterval=30s
+HealthRetries=3
+HealthStartPeriod=60s
+HealthOnFailure=kill
 PodmanArgs=--log-opt max-size=10m --log-opt max-file=3
 
 [Service]

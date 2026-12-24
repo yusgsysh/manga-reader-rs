@@ -3,7 +3,7 @@
 > 部署主机：`tokyo-server`（Debian GNU/Linux 13 trixie）
 > 运行时：Podman 5.4.2 + Quadlet（systemd 生成单元）
 > 对外入口：Cloudflare Tunnel（cloudflared）
-> 出站出口：Cloudflare WARP（pod 内容器共享 netns）
+> 出站出口：MicroWARP（pod 内容器共享 netns，内核 WireGuard + microsocks）
 
 ---
 
@@ -27,9 +27,9 @@ cloudflared.service ──► http://127.0.0.1:5173
                 │   :8080          │ socks5    │
                 │                  ▼           │
                 │            127.0.0.1:1080    │
-                │            （gost，WARP 镜像）│
+                │      （MicroWARP / microsocks）│
                 │                  │           │
-                │            WARP tun 隧道      │
+                │        wg0（内核 WireGuard）  │
                 └──────────────────┼───────────┘
                                    ▼
                           Cloudflare WARP 出口
@@ -41,7 +41,7 @@ cloudflared.service ──► http://127.0.0.1:5173
 设计要点：
 
 - **单一镜像**：Rust API 与前端静态资源同镜像，容器监听 `:8080`。
-- **fail-closed 出站**：后端所有出站请求强制走 pod 内 `127.0.0.1:1080`（HTTP + SOCKS5）。
+- **fail-closed 出站**：后端所有出站请求强制走 pod 内 `127.0.0.1:1080`（SOCKS5）。
   WARP 未就绪时请求直接失败，**不会静默回退直连**。
 - **启动即校验**：应用启动时检查 R2 存储桶，失败则 `exit 1`，由 systemd 重启。
   因此 **WARP 不可用会导致后端崩溃重启 → 入口 502**。
@@ -55,7 +55,7 @@ cloudflared.service ──► http://127.0.0.1:5173
 | --- | --- |
 | OS | Debian 13 (trixie)，x86_64 |
 | Podman | 5.4.2（需支持 Quadlet 与 `HealthOnFailure=`） |
-| 内核 | 支持 tun（`/dev/net/tun` 存在） |
+| 内核 | 支持 WireGuard（`wireguard` 模块可加载或已内置） |
 | 防火墙 | ufw 启用，需放行 podman0 转发 |
 | 时间同步 | 已启用（日志与证书依赖） |
 
@@ -64,9 +64,15 @@ cloudflared.service ──► http://127.0.0.1:5173
 ```bash
 apt-get update
 apt-get install -y podman
-ls -l /dev/net/tun          # 必须存在
+sudo modprobe wireguard     # 宿主机需能加载 WireGuard 模块（或内核已内置）
+lsmod | grep wireguard
 podman --version
 ```
+
+> MicroWARP 默认走内核 WireGuard，容器通过 `NET_ADMIN` + `SYS_MODULE` 创建
+> `wg0` 并改写路由，不再需要 `/dev/net/tun`。若宿主机内核没有 WireGuard 模块，
+> 可在 `manga-reader-warp.container` 设置 `TUNNEL_PROTOCOL=masque` 改用 usque
+> 用户态 MASQUE（内存占用更高）。
 
 ufw 关键规则（WARP 需要容器流量经 podman0 转发，否则连 WARP API 都会超时）：
 
@@ -85,14 +91,16 @@ ufw status numbered          # 应能看到 "Anywhere FWD Anywhere on podman0"
 | --- | --- |
 | `/etc/containers/systemd/manga-reader.pod` | 创建 pod、发布端口、netns sysctl |
 | `/etc/containers/systemd/manga-reader.container` | 后端应用容器 |
-| `/etc/containers/systemd/manga-reader-warp.container` | WARP 客户端 + gost |
+| `/etc/containers/systemd/manga-reader-warp.container` | MicroWARP（内核 WireGuard + microsocks） |
 | `/root/manga-reader-public/.env` | 应用配置（含密钥，权限应 600） |
 | `/etc/cloudflared/token` | Tunnel token（权限应 600） |
 | `/etc/systemd/system/cloudflared.service` | Tunnel 客户端服务 |
 | 卷 `manga-reader-public_backend_data` | SQLite 数据 `/app/data` |
-| 卷 `manga-reader-warp_data` | WARP 注册信息 `/var/lib/cloudflare-warp` |
+| 卷 `manga-reader-warp_data` | MicroWARP 注册信息 `/etc/wireguard/wg0.conf` |
 
 > ⚠️ 不要删除 `manga-reader-warp_data`：WARP 有注册频率限制，删卷会触发重新注册。
+> 迁移到 MicroWARP 后，`/etc/wireguard/wg0.conf` 写入同一个卷；旧的
+> `/var/lib/cloudflare-warp` 数据保留在卷内但不再使用，便于回滚。
 > 清理时避免 `podman system prune --volumes` 误删在用卷。
 
 ---
@@ -139,6 +147,8 @@ install -m 600 /dev/null /root/manga-reader-public/.env
 - 代理地址在 `.container` 中已显式覆盖为 `socks5://127.0.0.1:1080`，`.env` 里的宿主代理地址不会生效。
 - 当前 `.env` **未设置 `NO_PROXY`**，因此 R2 等所有出站都经 WARP。
   若某些内网地址需要直连，请追加 `NO_PROXY=host1,host2,10.0.0.0/8`。
+- 首次启动 MicroWARP 需要从 GitHub 下载 `wgcf` 并注册设备；GitHub 访问不通时在
+  `manga-reader-warp.container` 设置 `GH_PROXY`。
 
 ### 4.2 放置 Quadlet 文件
 
@@ -148,12 +158,12 @@ install -m 600 /dev/null /root/manga-reader-public/.env
 
 ```ini
 [Unit]
-Description=Manga Reader pod (manga-reader + Cloudflare WARP)
+Description=Manga Reader pod (manga-reader + MicroWARP)
 
 [Pod]
 PodName=manga-reader-pod
 PublishPort=127.0.0.1:5173:8080
-PodmanArgs=--sysctl=net.ipv6.conf.all.disable_ipv6=0 --sysctl=net.ipv4.conf.all.src_valid_mark=1
+PodmanArgs=--sysctl=net.ipv4.conf.all.src_valid_mark=1 --sysctl=net.ipv6.conf.all.disable_ipv6=0 --sysctl=net.ipv6.conf.default.disable_ipv6=0 --sysctl=net.ipv6.conf.all.forwarding=1
 
 [Service]
 Restart=always
@@ -197,20 +207,27 @@ WantedBy=multi-user.target
 
 ```ini
 [Container]
-Image=docker.io/caomingjun/warp:latest
+Image=ghcr.io/ccbkkb/microwarp:latest
 ContainerName=manga-reader-warp
 Pod=manga-reader.pod
-Environment=WARP_SLEEP=2
-Volume=manga-reader-warp_data:/var/lib/cloudflare-warp
-AddDevice=/dev/net/tun
+# 仅监听 pod netns 回环，1080 不发布到宿主机；无认证仅限 pod 内可达。
+Environment=BIND_ADDR=127.0.0.1
+Environment=BIND_PORT=1080
+Environment=ALLOW_NO_AUTH=1
+# wireguard（内核 wg0，默认）| masque（usque 用户态，WireGuard 被封时备用）
+Environment=TUNNEL_PROTOCOL=wireguard
+Environment=ENABLE_IPV6=1
+# 可选：自定义 WireGuard 节点 / 首次下载 wgcf 的 GitHub 代理前缀
+#Environment=ENDPOINT_IP=162.159.192.1:4500
+#Environment=GH_PROXY=
+Volume=manga-reader-warp_data:/etc/wireguard
 AddCapability=NET_ADMIN
-AddCapability=MKNOD
-AddCapability=AUDIT_WRITE
+AddCapability=SYS_MODULE
 PidsLimit=256
 
-# warp-svc 由 entrypoint 后台启动、无守护；守护进程死掉时 gost 与容器仍是 running。
-# 健康检查失败 -> kill 容器 -> Restart=always 拉起，避免 WARP 静默掉线。
-HealthCmd=warp-cli --accept-tos status | grep -q Connected
+# 经 SOCKS 访问 Cloudflare trace，确认隧道真的可用；失败 -> kill 容器 ->
+# Restart=always 拉起，避免隧道掉线但 microsocks 仍在监听。
+HealthCmd=curl -4 -fsS --max-time 10 --socks5 127.0.0.1:1080 https://1.1.1.1/cdn-cgi/trace | grep -q -e warp=on -e warp=plus
 HealthInterval=30s
 HealthRetries=3
 HealthStartPeriod=60s
@@ -223,8 +240,9 @@ Restart=always
 RestartSec=5
 ```
 
-> WARP 容器**不要**加 `NoNewPrivileges=true` / `DropCapability=all`，否则无法创建 tun、改写路由。
-> 可选：在 `.env` 或单元中设置 `WARP_LICENSE_KEY` 使用 WARP+。
+> MicroWARP 容器**不要**加 `NoNewPrivileges=true` / `DropCapability=all`，否则无法创建 `wg0`、改写路由。
+> WireGuard 路径不支持 WARP+ 授权码；如需 WARP+ 或 WireGuard UDP 被封锁，可改用
+> `TUNNEL_PROTOCOL=masque`（usque 用户态，内存占用更高，可用 `GOMEMLIMIT` 限制）。
 
 ### 4.3 生成并启动
 
@@ -262,12 +280,12 @@ http://127.0.0.1:5173
 | 层 | 机制 | 行为 |
 | --- | --- | --- |
 | 应用 | `HealthCmd` 探测 `/healthz`（30s/3 次） | 仅标记 unhealthy；进程退出由 `Restart=always` 拉起 |
-| WARP | `warp-cli status` 含 `Connected`（30s/3 次） | `HealthOnFailure=kill` → 容器被 kill → systemd 自动重建 |
+| WARP | 经 SOCKS 探测 Cloudflare trace 含 `warp=on` / `warp=plus`（30s/3 次） | `HealthOnFailure=kill` → 容器被 kill → systemd 自动重建 |
 | 启动顺序 | `Wants/After=manga-reader-warp.service` | WARP 先起，后端随后 |
 | 出口 | fail-closed | WARP 不可用时出站直接失败，不回落直连 |
 
-WARP 健康检查是必要的：其 entrypoint 只执行 `warp-svc &`，没有进程守护；
-warp-svc 挂掉后 gost 与容器仍显示 running，systemd 不会重启。
+WARP 健康检查是必要的：MicroWARP entrypoint 最终 `exec microsocks`，隧道握手
+失败或掉线时 microsocks 仍可能是 running；健康检查失败会触发 kill 重建。
 
 ---
 
@@ -278,12 +296,12 @@ warp-svc 挂掉后 gost 与容器仍显示 running，systemd 不会重启。
 systemctl is-active manga-reader manga-reader-warp manga-reader-pod
 podman pod ps
 
-# 2) WARP 状态与出口
-podman exec manga-reader-warp warp-cli --accept-tos status
-podman exec manga-reader-warp curl -fsS --max-time 20 \
-  --socks5-hostname 127.0.0.1:1080 https://www.cloudflare.com/cdn-cgi/trace \
+# 2) MicroWARP 状态与出口
+podman exec manga-reader-warp ip -brief link show wg0
+podman exec manga-reader-warp curl -4 -fsS --max-time 20 \
+  --socks5 127.0.0.1:1080 https://1.1.1.1/cdn-cgi/trace \
   | grep -E '^(ip|warp|loc)='
-# 期望：Status update: Connected / Network: healthy / warp=on
+# 期望：wg0 UP / warp=on（或 warp=plus）
 
 # 3) 容器健康
 podman inspect manga-reader-warp --format '{{.State.Health.Status}}'
@@ -315,7 +333,7 @@ systemctl restart manga-reader.service
 
 ```bash
 journalctl -u manga-reader -f          # 应用
-journalctl -u manga-reader-warp -f     # gost / WARP
+journalctl -u manga-reader-warp -f     # MicroWARP / microsocks
 journalctl -u cloudflared -f           # 隧道
 podman logs --tail 100 manga-reader-warp
 ```
@@ -360,8 +378,8 @@ journalctl -u cloudflared -n 100 --no-pager  # 是否 origin unreachable
 **典型根因（已实际发生）**：
 
 ```
-WARP warp-svc 死亡 / 注册数据卷丢失
-  → gost:1080 无可用上游，出站 "host unreachable"
+MicroWARP 隧道掉线 / wg0 不可用 / 注册数据卷丢失
+  → microsocks:1080 无可用出口，出站失败
   → 启动时 R2 桶校验失败 "storage bucket check failed"
   → 应用 exit 1，systemd 每 5 秒重启（NRestarts 持续增长）
   → cloudflared 拿不到源站 → 用户侧 502
@@ -370,40 +388,47 @@ WARP warp-svc 死亡 / 注册数据卷丢失
 判定命令：
 
 ```bash
-podman exec manga-reader-warp warp-cli --accept-tos status   # Connection refused = daemon 已死
-podman exec manga-reader-warp pgrep -a warp                  # 无输出 = warp-svc 不在
 podman inspect manga-reader-warp --format '{{.State.Health.Status}}'
+podman top manga-reader-warp pid user comm args      # 应有 microsocks
+podman exec manga-reader-warp ip -brief link show wg0
+podman exec manga-reader-warp wg show wg0
 ```
 
 恢复：
 
 ```bash
 systemctl restart manga-reader-warp
-podman exec manga-reader-warp warp-cli --accept-tos status
+podman exec manga-reader-warp curl -4 -fsS --socks5 127.0.0.1:1080 \
+  https://1.1.1.1/cdn-cgi/trace | grep -E '^(warp|ip)='
 systemctl restart manga-reader
 ```
 
-若 `warp-cli` 提示需要重新注册或注册数据已损坏：
+若 `wg0.conf` 损坏或注册数据丢失（`MicroWARP` 日志提示注册失败/无配置）：
 
 ```bash
 podman stop manga-reader-warp
 podman volume rm manga-reader-warp_data
-systemctl restart manga-reader-warp     # 自动重新注册并连接
+systemctl restart manga-reader-warp     # 下载 wgcf 自动重新注册并连接
 ```
 
-### 9.2 WARP 连不上（容器 running 但无出口）
+### 9.2 MicroWARP 连不上（容器 running 但无出口）
 
 ```bash
-podman exec manga-reader-warp warp-cli --accept-tos status
+podman logs --tail 100 manga-reader-warp
+podman exec manga-reader-warp ip -brief link show wg0
+podman exec manga-reader-warp wg show wg0
 ufw status | grep podman0        # 必须有 FWD allow
-ip link show | grep -i cloudflare
+ip link show | grep -i wireguard
 ```
 
 常见原因：
 
 - ufw 未放行 `podman0` 转发；
-- 宿主机禁用 IPv6 或缺少 `src_valid_mark`（pod 已通过 `PodmanArgs` 设置）；
-- 注册数据卷被删 / 损坏 → 重新注册；
+- 宿主机缺少 WireGuard 内核模块，或容器缺少 `NET_ADMIN` / `SYS_MODULE`
+  → 宿主机 `modprobe wireguard`，或改用 `TUNNEL_PROTOCOL=masque`；
+- 宿主机 IPv6 异常导致 `wg-quick up wg0` 失败 → 设 `ENABLE_IPV6=0` 或改用 MASQUE；
+- 首次注册下载 `wgcf` 失败（GitHub 不可达）→ 设置 `GH_PROXY`；
+- 注册数据卷被删 / 损坏 → 重新注册（注意 Cloudflare 注册限流）；
 - 出口 IP 被目标站点封禁（WARP 共享 IP，部分站点会 403/429）。
 
 ### 9.3 后端启动即退出
@@ -433,13 +458,23 @@ journalctl -u manga-reader-pod -n 100 --no-pager
 
 ## 10. 回滚
 
-WARP 健康检查改动前的备份：
+迁移到 MicroWARP 前的备份与回滚（旧镜像的 `warp-cli` 注册数据仍保留在
+`manga-reader-warp_data` 卷的 `/var/lib/cloudflare-warp`，无需重新注册）：
 
 ```bash
-cp -a /root/manga-reader-warp.container.bak.<时间戳> \
+cp -a /etc/containers/systemd/manga-reader-warp.container.bak.<时间戳> \
       /etc/containers/systemd/manga-reader-warp.container
 systemctl daemon-reload
 systemctl restart manga-reader-warp
+```
+
+迁移时建议先备份三个 Quadlet 单元：
+
+```bash
+tar czf /root/backup/mr-quadlet-$(date +%F).tgz \
+  /etc/containers/systemd/manga-reader.pod \
+  /etc/containers/systemd/manga-reader.container \
+  /etc/containers/systemd/manga-reader-warp.container
 ```
 
 镜像回滚：
@@ -459,3 +494,5 @@ systemctl daemon-reload && systemctl restart manga-reader
 3. **WARP 是共享出口**：Cloudflare WARP 的出口 IP 可能被部分站点风控，遇到 403/429 属预期。
 4. **单点**：pod 内 WARP 是唯一出口；如需高可用，应增加备用代理并调整 `HTTP_PROXY` 策略。
 5. **磁盘**：主机 23G，镜像与日志会累积，建议定期 `podman image prune`（**不要**加 `--volumes`）。
+6. **MicroWARP 首次启动**：需联网下载 `wgcf` 并重新注册，旧卷中的 `warp-cli` 注册不会被使用；
+   若 GitHub 不可达，设置 `GH_PROXY`。
