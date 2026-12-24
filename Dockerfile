@@ -42,26 +42,36 @@ RUN apk add --no-cache build-base perl pkgconfig openssl-dev openssl-libs-static
 
 WORKDIR /src
 
-# Dependency layer: compile only the manifest first when possible.
-COPY Cargo.toml Cargo.lock ./
-COPY build.rs rust-toolchain.toml ./
+# Keep the musl binary dynamically linked to match the Alpine runtime packages.
+ENV RUSTFLAGS="-C target-feature=-crt-static"
+
+# Dependency layer: compile all third-party crates against a stub crate so
+# edits to src/ or the frontend bundle only rebuild `manga-reader` itself.
+# Build with default features so the native and pureonly variants share this
+# layer (pureonly is a subset of the dependency graph).
+COPY Cargo.toml Cargo.lock rust-toolchain.toml build.rs ./
+RUN set -eux; \
+    mkdir -p src/bin web/dist; \
+    printf 'fn main() {}\n' > src/main.rs; \
+    printf 'fn main() {}\n' > src/bin/reset_admin.rs; \
+    : > src/lib.rs; \
+    cargo build --release --bin manga-reader --bin reset-admin
+
 COPY src ./src
 COPY web ./web
 # Replace the placeholder with the real bundle produced above.
 RUN rm -rf web/dist && mkdir -p web/dist
 COPY --from=frontend /app/dist ./web/dist
+# COPY preserves source timestamps; touch so Cargo rebuilds the crate and
+# reruns build.rs to embed the real sources and frontend bundle.
+RUN find src web/dist -type f -exec touch {} \; && touch build.rs
 
 # The default build links libwebp statically through the webp crate (vendored
 # C sources compiled by libwebp-sys in this builder stage). PURE_WEBP_BUILD=1
 # builds with only the pure-Rust `image-webp` codec: the binary rejects
 # WEBP_BACKEND=libwebp and contains no libwebp C code.
 ARG PURE_WEBP_BUILD=0
-# Keep the musl binary dynamically linked to match the Alpine runtime packages.
-ENV RUSTFLAGS="-C target-feature=-crt-static"
-RUN --mount=type=cache,id=manga-cargo-registry,target=/usr/local/cargo/registry \
-    --mount=type=cache,id=manga-cargo-git,target=/usr/local/cargo/git \
-    --mount=type=cache,id=manga-cargo-target,target=/src/target \
-    set -eux; \
+RUN set -eux; \
     if [ "$PURE_WEBP_BUILD" = "1" ]; then \
       cargo build --release --no-default-features --features pureonly --bin manga-reader --bin reset-admin; \
     else \

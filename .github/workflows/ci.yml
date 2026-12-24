@@ -141,11 +141,12 @@ jobs:
           EXPECT_FIXED=1 bun e2e/repro-reader-loading.mjs
 
   # ------------------------------------------------------------
-  # Image publish on main / manual runs.
+  # Docker image build, publish on main / manual runs, and WebP runtime
+  # validation. One job builds each image once; native and pureonly share the
+  # dependency layer through the GHA build cache.
   # ------------------------------------------------------------
   docker-publish:
-    name: Build and Push Docker Image
-    if: github.event_name != 'pull_request'
+    name: Docker Images and WebP Runtime
     needs:
       - backend-test
       - frontend-test
@@ -161,6 +162,9 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v5
 
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
       - name: Tag database cache key
         id: tag-db
         run: echo "rev=$(date -u +%Y%m%d)" >> "$GITHUB_OUTPUT"
@@ -170,16 +174,6 @@ jobs:
         run: |
           set -euo pipefail
           echo "name=ghcr.io/$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')/manga-reader-rs" >> "$GITHUB_OUTPUT"
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
-
-      - name: Login to GitHub Container Registry
-        uses: docker/login-action@v4
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Image metadata
         id: meta
@@ -191,40 +185,13 @@ jobs:
             type=sha
             type=raw,value=latest,enable={{is_default_branch}}
 
-      - name: Build and push
-        uses: docker/build-push-action@v7
+      - name: Login to GitHub Container Registry
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v4
         with:
-          context: .
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha,scope=manga-reader-rs
-          cache-to: type=gha,scope=manga-reader-rs,mode=max
-          build-args: |
-            TAG_DB_REV=${{ steps.tag-db.outputs.rev }}
-          provenance: false
-          sbom: false
-
-  # ------------------------------------------------------------
-  # WebP native vs pure backend runtime validation.
-  # ------------------------------------------------------------
-  webp-native-runtime:
-    name: WebP Native Runtime
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    timeout-minutes: 45
-
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v5
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
-
-      - name: Tag database cache key
-        id: tag-db
-        run: echo "rev=$(date -u +%Y%m%d)" >> "$GITHUB_OUTPUT"
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Build runtime image with static webp binding
         uses: docker/build-push-action@v7
@@ -232,8 +199,9 @@ jobs:
           context: .
           load: true
           tags: manga-reader:webp-native
-          cache-from: type=gha,scope=manga-reader-rs-webp
-          cache-to: type=gha,scope=manga-reader-rs-webp,mode=max
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=manga-reader-rs
+          cache-to: type=gha,scope=manga-reader-rs,mode=max
           build-args: |
             TAG_DB_REV=${{ steps.tag-db.outputs.rev }}
 
@@ -297,7 +265,10 @@ jobs:
           context: .
           load: true
           tags: manga-reader:webp-pureonly
-          cache-from: type=gha,scope=manga-reader-rs-webp
+          cache-from: |
+            type=gha,scope=manga-reader-rs
+            type=gha,scope=manga-reader-rs-pureonly
+          cache-to: type=gha,scope=manga-reader-rs-pureonly,mode=max
           build-args: |
             TAG_DB_REV=${{ steps.tag-db.outputs.rev }}
             PURE_WEBP_BUILD=1
@@ -360,13 +331,24 @@ jobs:
           grep -q '"msg":"WebP backend: rust"' forced-pure.log
           grep -q '"reason":"built with pureonly feature"' forced-pure.log
 
+      - name: Push native image
+        if: github.event_name != 'pull_request'
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          set -euo pipefail
+          while IFS= read -r tag; do
+            [ -n "$tag" ] || continue
+            docker tag manga-reader:webp-native "$tag"
+            docker push "$tag"
+          done <<< "$TAGS"
+
   summary:
     name: Job Summary
     needs:
       - backend-test
       - frontend-test
       - docker-publish
-      - webp-native-runtime
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -376,7 +358,6 @@ jobs:
           BACKEND_RESULT: ${{ needs.backend-test.result }}
           FRONTEND_RESULT: ${{ needs.frontend-test.result }}
           DOCKER_PUBLISH_RESULT: ${{ needs.docker-publish.result }}
-          WEBP_NATIVE_RESULT: ${{ needs.webp-native-runtime.result }}
         run: |
           {
             echo "## CI Summary"
@@ -385,6 +366,5 @@ jobs:
             echo "| --- | --- |"
             echo "| Backend Tests | ${BACKEND_RESULT} |"
             echo "| Frontend Tests | ${FRONTEND_RESULT} |"
-            echo "| Build and Push Docker Image | ${DOCKER_PUBLISH_RESULT} |"
-            echo "| WebP Native Runtime | ${WEBP_NATIVE_RESULT} |"
+            echo "| Docker Images and WebP Runtime | ${DOCKER_PUBLISH_RESULT} |"
           } >> "$GITHUB_STEP_SUMMARY"
