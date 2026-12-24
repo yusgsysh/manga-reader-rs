@@ -6,6 +6,7 @@ use std::io::Read;
 use manga_reader::config;
 use manga_reader::crypto::hash_password;
 use manga_reader::db::{col_blob, ts_arg, Arg, Db};
+use manga_reader::sql;
 
 fn env_or(key: &str, fallback: &str) -> String {
     match std::env::var(key) {
@@ -127,7 +128,7 @@ async fn reset_password(db: &Db, username: &str, password: &str) -> Result<(), S
     }
     let row = db
         .fetch_optional(
-            "SELECT id FROM users WHERE username = ? LIMIT 1",
+            sql::get("reset_admin.find_user"),
             vec![Arg::Text(username.to_string())],
         )
         .await
@@ -137,7 +138,7 @@ async fn reset_password(db: &Db, username: &str, password: &str) -> Result<(), S
     let hash = hash_password(password)?;
     let now = chrono::Utc::now();
     db.execute(
-        "UPDATE users SET password_hash = ?, status = ?, token_version = token_version + 1, totp_secret_ciphertext = '', totp_enabled = ?, totp_confirmed_at = NULL, recovery_code_hashes = CAST(? AS JSONB), updated_at = CAST(? AS TIMESTAMPTZ) WHERE id = ?",
+        sql::get("reset_admin.reset_password"),
         vec![
             Arg::Text(hash),
             Arg::Text(config::STATUS_ACTIVE.to_string()),

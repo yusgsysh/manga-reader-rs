@@ -21,6 +21,7 @@ use uuid::Uuid;
 use crate::config::{parse_cookie_string, CookieConfig};
 use crate::crypto;
 use crate::db::{self, col_blob, col_str, ts_arg, Arg, Db};
+use crate::sql;
 
 /// Missing cookie credentials marker returned by [`Service::client`].
 pub const ERR_NOT_CONFIGURED: &str = "exhentai cookie is not configured";
@@ -801,7 +802,7 @@ impl Service {
         if row.is_none() {
             self.db
                 .execute(
-                    "INSERT INTO user_setting (user_id, cookie_ciphertext, cookie_status, cookie_verified_at, site, preferences, created_at, updated_at) VALUES (?, ?, ?, NULL, ?, NULL, CAST(? AS TIMESTAMPTZ), CAST(? AS TIMESTAMPTZ))",
+                    sql::get("user_setting.insert_cookie"),
                     vec![
                         Arg::Blob(db::uuid_blob(user_id)),
                         Arg::Text(sealed),
@@ -816,7 +817,7 @@ impl Service {
         } else {
             self.db
                 .execute(
-                    "UPDATE user_setting SET cookie_ciphertext = ?, cookie_status = ?, cookie_verified_at = NULL, site = ?, updated_at = CAST(? AS TIMESTAMPTZ) WHERE user_id = ?",
+                    sql::get("user_setting.update_cookie"),
                     vec![
                         Arg::Text(sealed),
                         Arg::Text(STATUS_UNVERIFIED.to_string()),
@@ -837,10 +838,7 @@ impl Service {
     pub async fn scrub_legacy_cookies(&self) -> Result<usize, String> {
         let rows = self
             .db
-            .fetch_all(
-                "SELECT user_id, cookie_ciphertext FROM user_setting WHERE cookie_ciphertext <> ''",
-                vec![],
-            )
+            .fetch_all(sql::get("user_setting.list_ciphers"), vec![])
             .await
             .map_err(|e| format!("list stored cookies: {e}"))?;
         let mut updated = 0usize;
@@ -861,7 +859,7 @@ impl Service {
             let now = Utc::now();
             self.db
                 .execute(
-                    "UPDATE user_setting SET cookie_ciphertext = ?, updated_at = CAST(? AS TIMESTAMPTZ) WHERE user_id = ?",
+                    sql::get("user_setting.update_ciphertext"),
                     vec![
                         Arg::Text(sealed_new),
                         ts_arg(now),
@@ -880,7 +878,7 @@ impl Service {
         let now = Utc::now();
         self.db
             .execute(
-                "UPDATE user_setting SET cookie_ciphertext = ?, cookie_status = ?, cookie_verified_at = NULL, updated_at = CAST(? AS TIMESTAMPTZ) WHERE user_id = ?",
+                sql::get("user_setting.clear_cookie"),
                 vec![
                     Arg::Text(String::new()),
                     Arg::Text(STATUS_UNSET.to_string()),
@@ -899,7 +897,7 @@ impl Service {
         let now = Utc::now();
         self.db
             .execute(
-                "UPDATE user_setting SET cookie_status = ?, cookie_verified_at = CAST(? AS TIMESTAMPTZ), updated_at = CAST(? AS TIMESTAMPTZ) WHERE user_id = ?",
+                sql::get("user_setting.set_status"),
                 vec![
                     Arg::Text(status.to_string()),
                     db::ts_arg(now),
@@ -945,7 +943,7 @@ impl Service {
         if row.is_none() {
             self.db
                 .execute(
-                    "INSERT INTO user_setting (user_id, cookie_ciphertext, cookie_status, cookie_verified_at, site, preferences, created_at, updated_at) VALUES (?, '', ?, NULL, ?, CAST(? AS JSONB), CAST(? AS TIMESTAMPTZ), CAST(? AS TIMESTAMPTZ))",
+                    sql::get("user_setting.insert_preferences"),
                     vec![
                         Arg::Blob(db::uuid_blob(user_id)),
                         Arg::Text(STATUS_UNSET.to_string()),
@@ -960,7 +958,7 @@ impl Service {
         } else {
             self.db
                 .execute(
-                    "UPDATE user_setting SET preferences = CAST(? AS JSONB), updated_at = CAST(? AS TIMESTAMPTZ) WHERE user_id = ?",
+                    sql::get("user_setting.update_preferences"),
                     vec![
                         Arg::Text(encoded),
                         db::ts_arg(now),
@@ -981,7 +979,7 @@ impl Service {
         if row.is_none() {
             self.db
                 .execute(
-                    "INSERT INTO user_setting (user_id, cookie_ciphertext, cookie_status, cookie_verified_at, site, preferences, created_at, updated_at) VALUES (?, '', ?, NULL, ?, NULL, CAST(? AS TIMESTAMPTZ), CAST(? AS TIMESTAMPTZ))",
+                    sql::get("user_setting.insert_site"),
                     vec![
                         Arg::Blob(db::uuid_blob(user_id)),
                         Arg::Text(STATUS_UNSET.to_string()),
@@ -995,7 +993,7 @@ impl Service {
         } else {
             self.db
                 .execute(
-                    "UPDATE user_setting SET site = ?, updated_at = CAST(? AS TIMESTAMPTZ) WHERE user_id = ?",
+                    sql::get("user_setting.update_site"),
                     vec![
                         Arg::Text(normalized.to_string()),
                         db::ts_arg(now),
@@ -1037,7 +1035,7 @@ impl Service {
         let row = self
             .db
             .fetch_optional(
-                "SELECT cookie_ciphertext, cookie_status, CAST(cookie_verified_at AS TEXT) AS cookie_verified_at, site, CAST(preferences AS TEXT) AS preferences, CAST(updated_at AS TEXT) AS updated_at FROM user_setting WHERE user_id = ?",
+                sql::get("user_setting.get"),
                 vec![Arg::Blob(db::uuid_blob(user_id))],
             )
             .await

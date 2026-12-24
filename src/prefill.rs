@@ -35,6 +35,7 @@ use crate::db::{
 use crate::http::{json, json_ok, parse_json_body, ApiError, ApiResult};
 use crate::imagecache::{self, MinioCache};
 use crate::models::{PrefillItemError, PrefillJobJson, PrefillProgressJson};
+use crate::sql;
 use crate::storage::{self, ObjectInfo, ObjectStorage};
 
 pub const PREFILL_STATUS_QUEUED: &str = "queued";
@@ -56,8 +57,6 @@ const PREFILL_JOB_ID_ERR: &str = "invalid job id";
 
 /// Cache-Control stored alongside cached page images (private, immutable, 1y).
 const PAGE_IMAGE_CACHE_CONTROL: &str = "private, max-age=31536000, immutable";
-
-const PREFILL_SELECT_COLS: &str = "job_id, user_id, CAST(COALESCE(gallery_id, 0) AS BIGINT) AS gallery_id, token, title, CAST(urls AS TEXT) AS urls, status, total, failed_count, CAST(errors AS TEXT) AS errors, COALESCE(archive_key, '') AS archive_key, CAST(COALESCE(archive_size, 0) AS BIGINT) AS archive_size, COALESCE(archive_etag, '') AS archive_etag, CAST(created_at AS TEXT) AS created_at, CAST(updated_at AS TEXT) AS updated_at, COALESCE(CAST(finished_at AS TEXT), '') AS finished_at";
 
 #[derive(Debug, Clone)]
 struct PrefillRow {
@@ -309,7 +308,7 @@ impl PrefillManager {
             let result = self
                 .db
                 .execute(
-                    "UPDATE prefill_job SET status = ?, updated_at = CAST(? AS TIMESTAMPTZ) WHERE status = ?",
+                    sql::get("prefill.requeue_running"),
                     vec![
                         Arg::Text(PREFILL_STATUS_QUEUED.to_string()),
                         ts_arg(Utc::now()),
@@ -382,8 +381,9 @@ impl PrefillManager {
     /// Claim the oldest queued job by atomically flipping it to running.
     async fn next_queued(&self) -> Option<(Uuid, Uuid)> {
         loop {
-            let sql = format!(
-                "SELECT {PREFILL_SELECT_COLS} FROM prefill_job WHERE status = ? ORDER BY created_at ASC LIMIT 1"
+            let sql = sql::render(
+                "prefill.next_queued",
+                &[("columns", sql::get("prefill.select_columns"))],
             );
             let row = match self
                 .db
@@ -408,7 +408,7 @@ impl PrefillManager {
                 let result = self
                     .db
                     .execute(
-                        "UPDATE prefill_job SET status = ?, updated_at = CAST(? AS TIMESTAMPTZ) WHERE job_id = ? AND user_id = ? AND status = ?",
+                        sql::get("prefill.claim_queued"),
                         vec![
                             Arg::Text(PREFILL_STATUS_RUNNING.to_string()),
                             ts_arg(Utc::now()),
@@ -756,11 +756,11 @@ impl PrefillManager {
         let mut last_err = String::new();
         for attempt in 0..3 {
             let mut sets = vec![
-                "status = ?",
-                "failed_count = ?",
-                "errors = CAST(? AS JSONB)",
-                "finished_at = CAST(? AS TIMESTAMPTZ)",
-                "updated_at = CAST(? AS TIMESTAMPTZ)",
+                sql::get("prefill.set_status"),
+                sql::get("prefill.set_failed_count"),
+                sql::get("prefill.set_errors"),
+                sql::get("prefill.set_finished_at"),
+                sql::get("prefill.set_updated_at"),
             ];
             let mut args = vec![
                 Arg::Text(status.to_string()),
@@ -770,26 +770,29 @@ impl PrefillManager {
                 ts_arg(now),
             ];
             if let Some(info) = archive_info {
-                sets.push("archive_key = ?");
-                sets.push("archive_size = ?");
-                sets.push("archive_etag = ?");
+                sets.push(sql::get("prefill.set_archive_key"));
+                sets.push(sql::get("prefill.set_archive_size"));
+                sets.push(sql::get("prefill.set_archive_etag"));
                 args.push(Arg::Text(info.key.clone()));
                 args.push(Arg::Int(info.size));
                 args.push(Arg::Text(info.e_tag.clone()));
             }
-            let mut where_sql = format!(
-                "job_id = ? AND status IN ('{}', '{}')",
-                PREFILL_STATUS_QUEUED, PREFILL_STATUS_RUNNING
+            let mut where_sql = sql::render(
+                "prefill.where_finish",
+                &[
+                    ("queued", PREFILL_STATUS_QUEUED),
+                    ("running", PREFILL_STATUS_RUNNING),
+                ],
             );
             args.push(Arg::Blob(uuid_blob(id)));
             if enforce_user {
-                where_sql.push_str(" AND user_id = ?");
+                where_sql.push_str(sql::get("prefill.where_and_user"));
                 args.push(Arg::Blob(uuid_blob(user_id.unwrap())));
             }
-            let sql = format!(
-                "UPDATE prefill_job SET {} WHERE {}",
-                sets.join(", "),
-                where_sql
+            let sets_sql = sets.join(", ");
+            let sql = sql::render(
+                "prefill.update_job",
+                &[("sets", &sets_sql), ("where", &where_sql)],
             );
             match self.db.execute(&sql, args).await {
                 Ok(done) => {
@@ -878,8 +881,9 @@ impl PrefillManager {
     }
 
     async fn get_job(&self, user_id: Uuid, id: Uuid) -> Result<Option<PrefillRow>, sqlx::Error> {
-        let sql = format!(
-            "SELECT {PREFILL_SELECT_COLS} FROM prefill_job WHERE job_id = ? AND user_id = ? LIMIT 1"
+        let sql = sql::render(
+            "prefill.get_job",
+            &[("columns", sql::get("prefill.select_columns"))],
         );
         let row = self
             .db
@@ -1497,8 +1501,9 @@ pub async fn prefill_start(
     let title = req.title.unwrap_or_default();
 
     if gallery_id != 0 && !token.is_empty() {
-        let sql = format!(
-            "SELECT {PREFILL_SELECT_COLS} FROM prefill_job WHERE user_id = ? AND gallery_id = ? AND token = ? AND status IN (?, ?) ORDER BY created_at DESC LIMIT 1"
+        let sql = sql::render(
+            "prefill.find_active",
+            &[("columns", sql::get("prefill.select_columns"))],
         );
         let existing = state
             .prefill
@@ -1536,7 +1541,7 @@ pub async fn prefill_start(
     let now = Utc::now();
     let job_id = Uuid::now_v7();
     let urls_value = serde_json::to_value(&urls).unwrap_or_else(|_| serde_json::json!([]));
-    let insert_sql = "INSERT INTO prefill_job (job_id, user_id, gallery_id, token, title, urls, status, total, failed_count, errors, archive_key, archive_size, archive_etag, created_at, updated_at, finished_at) VALUES (?, ?, CAST(? AS BIGINT), ?, ?, CAST(? AS JSONB), ?, ?, ?, NULL, NULL, NULL, NULL, CAST(? AS TIMESTAMPTZ), CAST(? AS TIMESTAMPTZ), NULL)";
+    let insert_sql = sql::get("prefill.insert_job");
     let gallery_arg = if gallery_id != 0 {
         Arg::Int(gallery_id)
     } else {
@@ -1606,8 +1611,13 @@ pub async fn prefill_list(
     state.prefill.ensure_started().await;
     let uid = principal.id;
     let runs = state.prefill.snapshot_runs();
-    let sql = format!(
-        "SELECT {PREFILL_SELECT_COLS} FROM prefill_job WHERE user_id = ? ORDER BY created_at DESC LIMIT {PREFILL_LIST_LIMIT}"
+    let limit = PREFILL_LIST_LIMIT.to_string();
+    let sql = sql::render(
+        "prefill.list_jobs",
+        &[
+            ("columns", sql::get("prefill.select_columns")),
+            ("limit", &limit),
+        ],
     );
     let rows = state
         .prefill
@@ -1692,7 +1702,7 @@ pub async fn prefill_cancel(
             .prefill
             .db
             .execute(
-                "UPDATE prefill_job SET status = ?, finished_at = CAST(? AS TIMESTAMPTZ), updated_at = CAST(? AS TIMESTAMPTZ) WHERE job_id = ? AND user_id = ? AND status = ?",
+                sql::get("prefill.finish_terminal"),
                 vec![
                     Arg::Text(PREFILL_STATUS_CANCELLED.to_string()),
                     ts_arg(now),
@@ -1757,7 +1767,7 @@ pub async fn prefill_delete(
         .prefill
         .db
         .execute(
-            "DELETE FROM prefill_job WHERE job_id = ? AND user_id = ? AND status IN (?, ?, ?)",
+            sql::get("prefill.delete_job"),
             vec![
                 Arg::Blob(uuid_blob(id)),
                 Arg::Blob(uuid_blob(uid)),
@@ -1812,14 +1822,11 @@ pub async fn prefill_cleanup(
     }
     let uid = principal.id;
     let cutoff = Utc::now() - ChronoDuration::days(days);
+    let columns = sql::get("prefill.select_columns");
     let select_sql = if days > 0 {
-        format!(
-            "SELECT {PREFILL_SELECT_COLS} FROM prefill_job WHERE user_id = ? AND status IN (?, ?, ?) AND finished_at < CAST(? AS TIMESTAMPTZ)"
-        )
+        sql::render("prefill.select_cleanup_cutoff", &[("columns", columns)])
     } else {
-        format!(
-            "SELECT {PREFILL_SELECT_COLS} FROM prefill_job WHERE user_id = ? AND status IN (?, ?, ?)"
-        )
+        sql::render("prefill.select_cleanup_all", &[("columns", columns)])
     };
     let mut select_args = vec![
         Arg::Blob(uuid_blob(uid)),
@@ -1852,9 +1859,9 @@ pub async fn prefill_cleanup(
         .filter(|key| !key.is_empty())
         .collect();
     let delete_sql = if days > 0 {
-        "DELETE FROM prefill_job WHERE user_id = ? AND status IN (?, ?, ?) AND finished_at < CAST(? AS TIMESTAMPTZ)"
+        sql::get("prefill.delete_cleanup_cutoff")
     } else {
-        "DELETE FROM prefill_job WHERE user_id = ? AND status IN (?, ?, ?)"
+        sql::get("prefill.delete_cleanup_all")
     };
     let mut delete_args = vec![
         Arg::Blob(uuid_blob(uid)),

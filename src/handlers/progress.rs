@@ -17,6 +17,7 @@ use crate::db::{col_bool, col_i64, col_str, col_time, ts_arg, uuid_blob, Arg, Db
 use crate::gallerycache;
 use crate::http::{json, json_ok, parse_json_body, ApiError, ApiResult};
 use crate::models::{ReadingProgress, UpdateProgressRequest};
+use crate::sql;
 
 use super::common::{cleanup_gallery_cache, parse_gallery_path, record_deletes, record_upsert};
 
@@ -33,9 +34,7 @@ fn progress_from_row(row: &AnyRow) -> ReadingProgress {
 }
 
 fn progress_select_sql(where_clause: &str) -> String {
-    format!(
-        "SELECT gallery_id, token, current_page, progress, CASE WHEN completed THEN CAST(1 AS BIGINT) ELSE CAST(0 AS BIGINT) END AS completed, CAST(created_at AS TEXT) AS created_at, CAST(updated_at AS TEXT) AS updated_at FROM reading_progress WHERE {where_clause}"
-    )
+    sql::render("progress.select", &[("where", where_clause)])
 }
 
 async fn fetch_progress(
@@ -44,7 +43,7 @@ async fn fetch_progress(
     gallery_id: i64,
     token: &str,
 ) -> Result<Option<ReadingProgress>, sqlx::Error> {
-    let sql = progress_select_sql("user_id = ? AND gallery_id = ? AND token = ? LIMIT 1");
+    let sql = progress_select_sql(sql::get("progress.where_by_key"));
     let row = db
         .fetch_optional(
             &sql,
@@ -96,7 +95,7 @@ pub async fn update_progress(
 
     let uid = principal.id;
     let now = Utc::now();
-    let update_sql = "UPDATE reading_progress SET current_page = ?, progress = ?, completed = ?, updated_at = CAST(? AS TIMESTAMPTZ) WHERE user_id = ? AND gallery_id = ? AND token = ?";
+    let update_sql = sql::get("progress.update");
     let update_args = || {
         vec![
             Arg::Int(req.current_page),
@@ -116,7 +115,7 @@ pub async fn update_progress(
         .map_err(|e| ApiError::internal(format!("update progress failed: {e}")))?
         .rows_affected();
     if updated == 0 {
-        let insert_sql = "INSERT INTO reading_progress (id, user_id, gallery_id, token, current_page, progress, completed, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, CAST(? AS TIMESTAMPTZ), CAST(? AS TIMESTAMPTZ))";
+        let insert_sql = sql::get("progress.insert");
         let insert = state
             .db
             .execute(
@@ -155,7 +154,7 @@ pub async fn update_progress(
     let bumped = state
         .db
         .execute(
-            "UPDATE bookshelf SET updated_at = CAST(? AS TIMESTAMPTZ) WHERE user_id = ? AND gallery_id = ? AND token = ?",
+            sql::get("progress.bump_bookshelf"),
             vec![
                 ts_arg(now),
                 Arg::Blob(uuid_blob(uid)),
@@ -199,12 +198,10 @@ pub async fn recently_read(
     let uid = principal.id;
     let page_size = 25i64;
     let offset = page * page_size;
+    let sql = sql::get("progress.count");
     let total = state
         .db
-        .fetch_one(
-            "SELECT COUNT(*) AS n FROM reading_progress WHERE user_id = ?",
-            vec![Arg::Blob(uuid_blob(uid))],
-        )
+        .fetch_one(sql, vec![Arg::Blob(uuid_blob(uid))])
         .await
         .map(|r| col_i64(&r, "n"))
         .map_err(|e| ApiError::internal(format!("count recently read failed: {e}")))?;
@@ -213,7 +210,7 @@ pub async fn recently_read(
     } else {
         (total + page_size - 1) / page_size
     };
-    let sql = progress_select_sql("user_id = ? ORDER BY updated_at DESC LIMIT ? OFFSET ?");
+    let sql = progress_select_sql(sql::get("progress.where_recent"));
     let rows = state
         .db
         .fetch_all(
@@ -295,9 +292,9 @@ pub async fn cleanup_progress(
 
     // Collect purge keys for sync tombstones before deleting.
     let select = if days == 0 {
-        "SELECT gallery_id, token FROM reading_progress WHERE user_id = ?"
+        sql::get("progress.keys_all")
     } else {
-        "SELECT gallery_id, token FROM reading_progress WHERE user_id = ? AND updated_at < CAST(? AS TIMESTAMPTZ)"
+        sql::get("progress.keys_cutoff")
     };
     let mut args = vec![Arg::Blob(uuid_blob(uid))];
     if days != 0 {
@@ -316,7 +313,7 @@ pub async fn cleanup_progress(
         state
             .db
             .execute(
-                "DELETE FROM reading_progress WHERE user_id = ?",
+                sql::get("progress.delete_all"),
                 vec![Arg::Blob(uuid_blob(uid))],
             )
             .await
@@ -324,7 +321,7 @@ pub async fn cleanup_progress(
         state
             .db
             .execute(
-                "DELETE FROM reading_progress WHERE user_id = ? AND updated_at < CAST(? AS TIMESTAMPTZ)",
+                sql::get("progress.delete_cutoff"),
                 vec![Arg::Blob(uuid_blob(uid)), ts_arg(cutoff)],
             )
             .await

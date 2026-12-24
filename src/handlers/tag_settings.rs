@@ -13,6 +13,7 @@ use crate::auth::Principal;
 use crate::db::{col_i64, col_str, ts_arg, uuid_blob, Arg};
 use crate::http::{json_ok, parse_json_body, ApiError, ApiResult};
 use crate::models::{TagPreference, TagSettingsResponse};
+use crate::sql;
 
 const MAX_TAG_SETTINGS: usize = 10_000;
 const MIN_WEIGHT: i64 = -999;
@@ -82,7 +83,7 @@ pub async fn load_tag_rules(
 ) -> Result<Vec<TagPreference>, sqlx::Error> {
     let rows = db
         .fetch_all(
-            "SELECT tag, action, weight FROM tag_preference WHERE user_id = ? ORDER BY tag ASC",
+            sql::get("tag_settings.load_rules"),
             vec![Arg::Blob(uuid_blob(user_id))],
         )
         .await?;
@@ -130,7 +131,7 @@ pub async fn put_tag_settings(
         .begin()
         .await
         .map_err(|e| ApiError::internal(format!("start transaction failed: {e}")))?;
-    let del_sql = state.db.sql("DELETE FROM tag_preference WHERE user_id = ?");
+    let del_sql = state.db.sql(sql::get("tag_settings.delete_all"));
     if let Err(e) = crate::db::bind_args(sqlx::query(&del_sql), vec![Arg::Blob(uuid_blob(uid))])
         .execute(&mut *tx)
         .await
@@ -141,9 +142,7 @@ pub async fn put_tag_settings(
         )));
     }
     let now = chrono::Utc::now();
-    let ins_sql = state.db.sql(
-        "INSERT INTO tag_preference (user_id, tag, action, weight, created_at, updated_at) VALUES (?, ?, ?, ?, CAST(? AS TIMESTAMPTZ), CAST(? AS TIMESTAMPTZ))",
-    );
+    let ins_sql = state.db.sql(sql::get("tag_settings.insert_rule"));
     for rule in &normalized {
         let args = vec![
             Arg::Blob(uuid_blob(uid)),
@@ -198,7 +197,7 @@ async fn load_tag_baseline(
 ) -> Result<Vec<TagPreference>, sqlx::Error> {
     let rows = db
         .fetch_all(
-            "SELECT tag, action, weight FROM tag_sync_baseline WHERE user_id = ? ORDER BY tag ASC",
+            sql::get("tag_settings.load_baseline"),
             vec![Arg::Blob(uuid_blob(user_id))],
         )
         .await?;
@@ -231,10 +230,8 @@ async fn apply_tag_sync_state(
         .await
         .map_err(|e| format!("start transaction: {e}"))?;
     let now = chrono::Utc::now();
-    let del_pref_sql = db.sql("DELETE FROM tag_preference WHERE user_id = ? AND tag = ?");
-    let ins_pref_sql = db.sql(
-        "INSERT INTO tag_preference (user_id, tag, action, weight, created_at, updated_at) VALUES (?, ?, ?, ?, CAST(? AS TIMESTAMPTZ), CAST(? AS TIMESTAMPTZ))",
-    );
+    let del_pref_sql = db.sql(sql::get("tag_settings.delete_rule"));
+    let ins_pref_sql = db.sql(sql::get("tag_settings.insert_rule"));
     for op in pulls {
         if let Some(existing) = &op.existing {
             if let Err(e) = crate::db::bind_args(
@@ -269,7 +266,7 @@ async fn apply_tag_sync_state(
             }
         }
     }
-    let del_base_sql = db.sql("DELETE FROM tag_sync_baseline WHERE user_id = ?");
+    let del_base_sql = db.sql(sql::get("tag_settings.delete_baseline"));
     if let Err(e) = crate::db::bind_args(
         sqlx::query(&del_base_sql),
         vec![Arg::Blob(uuid_blob(user_id))],
@@ -282,9 +279,7 @@ async fn apply_tag_sync_state(
     }
     let mut keys: Vec<&String> = final_rules.keys().collect();
     keys.sort();
-    let ins_base_sql = db.sql(
-        "INSERT INTO tag_sync_baseline (user_id, tag, action, weight, created_at, updated_at) VALUES (?, ?, ?, ?, CAST(? AS TIMESTAMPTZ), CAST(? AS TIMESTAMPTZ))",
-    );
+    let ins_base_sql = db.sql(sql::get("tag_settings.insert_baseline"));
     for key in keys {
         let rule = &final_rules[key];
         let args = vec![

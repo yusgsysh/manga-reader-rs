@@ -17,6 +17,7 @@ pub mod metrics;
 pub mod middleware;
 pub mod models;
 pub mod prefill;
+pub mod sql;
 pub mod storage;
 pub mod sync;
 pub mod usercookie;

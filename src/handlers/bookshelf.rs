@@ -16,6 +16,7 @@ use crate::db::{col_i64, col_str, col_time, ts_arg, uuid_blob, Arg};
 use crate::gallerycache;
 use crate::http::{json, json_ok, ApiError, ApiResult};
 use crate::models::{BookshelfItem, BookshelfMutation, BookshelfStatus, ReadingProgress};
+use crate::sql;
 
 use super::common::{cleanup_gallery_cache, parse_gallery_path, record_delete, record_upsert};
 
@@ -42,12 +43,10 @@ pub async fn list_bookshelf(
     let page_size = 25i64;
     let offset = page * page_size;
 
+    let sql = sql::get("bookshelf.count");
     let total = state
         .db
-        .fetch_one(
-            "SELECT COUNT(*) AS n FROM bookshelf WHERE user_id = ?",
-            vec![Arg::Blob(uuid_blob(uid))],
-        )
+        .fetch_one(sql, vec![Arg::Blob(uuid_blob(uid))])
         .await
         .map(|r| col_i64(&r, "n"))
         .map_err(|e| ApiError::internal(format!("count bookshelf failed: {e}")))?;
@@ -60,7 +59,7 @@ pub async fn list_bookshelf(
     let rows = state
         .db
         .fetch_all(
-            "SELECT gallery_id, token, CAST(created_at AS TEXT) AS created_at, CAST(updated_at AS TEXT) AS updated_at FROM bookshelf WHERE user_id = ? ORDER BY updated_at DESC, gallery_id DESC, token DESC LIMIT ? OFFSET ?",
+            sql::get("bookshelf.list"),
             vec![
                 Arg::Blob(uuid_blob(uid)),
                 Arg::Int(page_size),
@@ -88,8 +87,9 @@ pub async fn list_bookshelf(
             }
         }
         let placeholders = ids.iter().map(|_| "?").collect::<Vec<_>>().join(", ");
-        let sql = format!(
-            "SELECT gallery_id, token, current_page, progress, CASE WHEN completed THEN CAST(1 AS BIGINT) ELSE CAST(0 AS BIGINT) END AS completed, CAST(created_at AS TEXT) AS created_at, CAST(updated_at AS TEXT) AS updated_at FROM reading_progress WHERE user_id = ? AND gallery_id IN ({placeholders})"
+        let sql = sql::render(
+            "bookshelf.progress_by_gallery_ids",
+            &[("placeholders", &placeholders)],
         );
         let mut args = vec![Arg::Blob(uuid_blob(uid))];
         args.extend(ids.into_iter().map(Arg::Int));
@@ -166,7 +166,7 @@ pub async fn add_bookshelf(
     let exists = state
         .db
         .fetch_optional(
-            "SELECT id FROM bookshelf WHERE user_id = ? AND gallery_id = ? AND token = ? LIMIT 1",
+            sql::get("bookshelf.exists"),
             vec![
                 Arg::Blob(uuid_blob(uid)),
                 Arg::Int(gallery_id),
@@ -193,7 +193,7 @@ pub async fn add_bookshelf(
     let insert = state
         .db
         .execute(
-            "INSERT INTO bookshelf (id, user_id, gallery_id, token, created_at, updated_at) VALUES (?, ?, ?, ?, CAST(? AS TIMESTAMPTZ), CAST(? AS TIMESTAMPTZ))",
+            sql::get("bookshelf.insert"),
             vec![
                 Arg::Blob(uuid_blob(Uuid::now_v7())),
                 Arg::Blob(uuid_blob(uid)),
@@ -257,7 +257,7 @@ pub async fn remove_bookshelf(
     state
         .db
         .execute(
-            "DELETE FROM bookshelf WHERE user_id = ? AND gallery_id = ? AND token = ?",
+            sql::get("bookshelf.delete"),
             vec![
                 Arg::Blob(uuid_blob(uid)),
                 Arg::Int(gallery_id),
@@ -291,7 +291,7 @@ pub async fn bookshelf_status(
     let row = state
         .db
         .fetch_optional(
-            "SELECT CAST(created_at AS TEXT) AS created_at FROM bookshelf WHERE user_id = ? AND gallery_id = ? AND token = ? LIMIT 1",
+            sql::get("bookshelf.status"),
             vec![
                 Arg::Blob(uuid_blob(principal.id)),
                 Arg::Int(gallery_id),

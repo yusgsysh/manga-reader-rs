@@ -45,6 +45,7 @@ use crate::db::{
 };
 use crate::http::{json_created, json_ok, parse_json_body, ApiError, ApiResult};
 use crate::models::{GalleryPageThumb, Tag};
+use crate::sql;
 
 /// Entities replicated by the sync protocol.
 pub const ENTITY_READING_PROGRESS: &str = "reading_progress";
@@ -607,7 +608,7 @@ impl SyncService {
         let now = Utc::now();
         self.db
             .execute(
-                "INSERT INTO sync_change (user_id, entity, gallery_id, token, op, changed_at) VALUES (?, ?, ?, ?, ?, CAST(? AS TIMESTAMPTZ))",
+                sql::get("sync.record_change"),
                 vec![
                     Arg::Blob(uuid_blob(user_id)),
                     Arg::Text(entity.to_string()),
@@ -638,7 +639,7 @@ impl SyncService {
         let mut values = Vec::with_capacity(keys.len());
         let mut args = Vec::with_capacity(keys.len() * 6);
         for (gallery_id, token) in keys {
-            values.push("(?, ?, ?, ?, ?, CAST(? AS TIMESTAMPTZ))");
+            values.push(sql::get("sync.change_values"));
             args.push(Arg::Blob(uuid_blob(user_id)));
             args.push(Arg::Text(entity.to_string()));
             args.push(Arg::Int(*gallery_id));
@@ -646,10 +647,8 @@ impl SyncService {
             args.push(Arg::Text(OP_DELETE.to_string()));
             args.push(ts_arg(now));
         }
-        let sql = format!(
-            "INSERT INTO sync_change (user_id, entity, gallery_id, token, op, changed_at) VALUES {}",
-            values.join(", ")
-        );
+        let values_sql = values.join(", ");
+        let sql = sql::render("sync.record_deletes", &[("values", &values_sql)]);
         self.db
             .execute(&sql, args)
             .await
@@ -780,7 +779,7 @@ impl SyncService {
 
     async fn clear_outbox(&self) -> Result<(), String> {
         self.db
-            .execute("DELETE FROM sync_change", vec![])
+            .execute(sql::get("sync.clear_changes"), vec![])
             .await
             .map(|_| ())
             .map_err(|e| format!("clear sync outbox: {e}"))
@@ -851,7 +850,7 @@ impl SyncService {
         match self
             .db
             .fetch_optional(
-                "SELECT username FROM users WHERE id = ?",
+                sql::get("sync.select_username"),
                 vec![Arg::Blob(uuid_blob(cfg.user_id))],
             )
             .await
@@ -1293,28 +1292,24 @@ pub fn log_record_error<E: std::fmt::Display>(err: E, entity: &str, gallery_id: 
 // ---------------------------------------------------------------------------
 
 async fn get_state(db: &Db, key: &str) -> Result<Option<String>, String> {
+    let sql = sql::get("sync.get_state");
     let row = db
-        .fetch_optional(
-            "SELECT \"value\" FROM sync_state WHERE \"key\" = ?",
-            vec![Arg::Text(key.to_string())],
-        )
+        .fetch_optional(sql, vec![Arg::Text(key.to_string())])
         .await
         .map_err(|e| format!("read sync state {key:?}: {e}"))?;
     Ok(row.map(|r| col_str(&r, "value")))
 }
 
 async fn set_state(db: &Db, key: &str, value: &str) -> Result<(), String> {
+    let select_sql = sql::get("sync.get_state");
     let existing = db
-        .fetch_optional(
-            "SELECT \"value\" FROM sync_state WHERE \"key\" = ?",
-            vec![Arg::Text(key.to_string())],
-        )
+        .fetch_optional(select_sql, vec![Arg::Text(key.to_string())])
         .await
         .map_err(|e| format!("read sync state {key:?}: {e}"))?;
     match existing {
         None => {
             db.execute(
-                "INSERT INTO sync_state (\"key\", \"value\", updated_at) VALUES (?, ?, CAST(? AS TIMESTAMPTZ))",
+                sql::get("sync.insert_state"),
                 vec![
                     Arg::Text(key.to_string()),
                     Arg::Text(value.to_string()),
@@ -1329,7 +1324,7 @@ async fn set_state(db: &Db, key: &str, value: &str) -> Result<(), String> {
                 return Ok(());
             }
             db.execute(
-                "UPDATE sync_state SET \"value\" = ?, updated_at = CAST(? AS TIMESTAMPTZ) WHERE \"key\" = ?",
+                sql::get("sync.update_state"),
                 vec![
                     Arg::Text(value.to_string()),
                     ts_arg(Utc::now()),
@@ -1375,10 +1370,7 @@ fn clamp_future_timestamp(t: &DateTime<Utc>) -> DateTime<Utc> {
 
 async fn pending_tombstones(db: &Db) -> Result<HashMap<ChangeKey, DateTime<Utc>>, String> {
     let rows = db
-        .fetch_all(
-            "SELECT user_id, entity, gallery_id, token, op, CAST(changed_at AS TEXT) AS changed_at FROM sync_change ORDER BY id ASC",
-            vec![],
-        )
+        .fetch_all(sql::get("sync.pending_tombstones"), vec![])
         .await
         .map_err(|e| format!("read pending tombstones: {e}"))?;
     let mut tombstones: HashMap<ChangeKey, DateTime<Utc>> = HashMap::new();
@@ -1497,7 +1489,7 @@ async fn apply_reading_progress(db: &Db, ch: Change) -> Result<bool, String> {
 
     let existing = db
         .fetch_optional(
-            "SELECT CAST(updated_at AS TEXT) AS updated_at FROM reading_progress WHERE user_id = ? AND gallery_id = ? AND token = ? LIMIT 1",
+            sql::get("sync.reading_progress_updated_at"),
             vec![
                 Arg::Blob(uuid_blob(ch.user_id)),
                 Arg::Int(ch.gallery_id),
@@ -1523,7 +1515,7 @@ async fn apply_reading_progress(db: &Db, ch: Change) -> Result<bool, String> {
             return Ok(false);
         }
         db.execute(
-            "DELETE FROM reading_progress WHERE user_id = ? AND gallery_id = ? AND token = ?",
+            sql::get("sync.delete_reading_progress"),
             vec![
                 Arg::Blob(uuid_blob(ch.user_id)),
                 Arg::Int(ch.gallery_id),
@@ -1541,7 +1533,7 @@ async fn apply_reading_progress(db: &Db, ch: Change) -> Result<bool, String> {
     };
     if existing.is_none() {
         db.execute(
-            "INSERT INTO reading_progress (id, user_id, gallery_id, token, current_page, progress, completed, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, CAST(? AS TIMESTAMPTZ), CAST(? AS TIMESTAMPTZ))",
+            sql::get("sync.insert_reading_progress"),
             vec![
                 Arg::Blob(uuid_blob(Uuid::now_v7())),
                 Arg::Blob(uuid_blob(ch.user_id)),
@@ -1562,7 +1554,7 @@ async fn apply_reading_progress(db: &Db, ch: Change) -> Result<bool, String> {
         return Ok(false);
     }
     db.execute(
-        "UPDATE reading_progress SET current_page = ?, progress = ?, completed = ?, updated_at = CAST(? AS TIMESTAMPTZ) WHERE user_id = ? AND gallery_id = ? AND token = ?",
+        sql::get("sync.update_reading_progress"),
         vec![
             Arg::Int(row.current_page),
             Arg::Float(row.progress),
@@ -1581,7 +1573,7 @@ async fn apply_reading_progress(db: &Db, ch: Change) -> Result<bool, String> {
 async fn apply_bookshelf(db: &Db, ch: Change) -> Result<bool, String> {
     let existing = db
         .fetch_optional(
-            "SELECT CAST(updated_at AS TEXT) AS updated_at FROM bookshelf WHERE user_id = ? AND gallery_id = ? AND token = ? LIMIT 1",
+            sql::get("sync.bookshelf_updated_at"),
             vec![
                 Arg::Blob(uuid_blob(ch.user_id)),
                 Arg::Int(ch.gallery_id),
@@ -1607,7 +1599,7 @@ async fn apply_bookshelf(db: &Db, ch: Change) -> Result<bool, String> {
             return Ok(false);
         }
         db.execute(
-            "DELETE FROM bookshelf WHERE user_id = ? AND gallery_id = ? AND token = ?",
+            sql::get("sync.delete_bookshelf"),
             vec![
                 Arg::Blob(uuid_blob(ch.user_id)),
                 Arg::Int(ch.gallery_id),
@@ -1625,7 +1617,7 @@ async fn apply_bookshelf(db: &Db, ch: Change) -> Result<bool, String> {
     };
     if existing.is_none() {
         db.execute(
-            "INSERT INTO bookshelf (id, user_id, gallery_id, token, created_at, updated_at) VALUES (?, ?, ?, ?, CAST(? AS TIMESTAMPTZ), CAST(? AS TIMESTAMPTZ))",
+            sql::get("sync.insert_bookshelf"),
             vec![
                 Arg::Blob(uuid_blob(Uuid::now_v7())),
                 Arg::Blob(uuid_blob(ch.user_id)),
@@ -1643,7 +1635,7 @@ async fn apply_bookshelf(db: &Db, ch: Change) -> Result<bool, String> {
         return Ok(false);
     }
     db.execute(
-        "UPDATE bookshelf SET updated_at = CAST(? AS TIMESTAMPTZ) WHERE user_id = ? AND gallery_id = ? AND token = ?",
+        sql::get("sync.update_bookshelf"),
         vec![
             ts_arg(row.updated_at),
             Arg::Blob(uuid_blob(ch.user_id)),
@@ -1659,7 +1651,7 @@ async fn apply_bookshelf(db: &Db, ch: Change) -> Result<bool, String> {
 async fn apply_gallery_cache(db: &Db, ch: Change) -> Result<bool, String> {
     let existing = db
         .fetch_optional(
-            "SELECT CAST(updated_at AS TEXT) AS updated_at FROM gallery_cache WHERE gallery_id = ? AND token = ? LIMIT 1",
+            sql::get("sync.gallery_cache_updated_at"),
             vec![Arg::Int(ch.gallery_id), Arg::Text(ch.token.clone())],
         )
         .await
@@ -1681,7 +1673,7 @@ async fn apply_gallery_cache(db: &Db, ch: Change) -> Result<bool, String> {
             return Ok(false);
         }
         db.execute(
-            "DELETE FROM gallery_cache WHERE gallery_id = ? AND token = ?",
+            sql::get("sync.delete_gallery_cache"),
             vec![Arg::Int(ch.gallery_id), Arg::Text(ch.token.clone())],
         )
         .await
@@ -1700,7 +1692,7 @@ async fn apply_gallery_cache(db: &Db, ch: Change) -> Result<bool, String> {
         let thumbs_json =
             serde_json::to_value(&row.thumbnails).unwrap_or_else(|_| serde_json::json!([]));
         db.execute(
-            "INSERT INTO gallery_cache (gallery_id, token, created_at, title, title_jpn, category, thumbnail, page_count, rating, rating_count, uploader, posted, posted_at, language, translated, file_size, favorited, expunged, tags, pages, thumbnails, meta_fetched_at, details_fetched_at, pages_fetched_at, thumbnail_fetched_at, updated_at) VALUES (?, ?, CAST(? AS TIMESTAMPTZ), ?, ?, ?, ?, ?, ?, ?, ?, ?, CAST(? AS TIMESTAMPTZ), ?, ?, ?, ?, ?, CAST(? AS JSONB), CAST(? AS JSONB), CAST(? AS JSONB), CAST(? AS TIMESTAMPTZ), CAST(? AS TIMESTAMPTZ), CAST(? AS TIMESTAMPTZ), CAST(? AS TIMESTAMPTZ), CAST(? AS TIMESTAMPTZ))",
+            sql::get("sync.insert_gallery_cache"),
             vec![
                 Arg::Int(ch.gallery_id),
                 Arg::Text(ch.token.clone()),
@@ -1741,105 +1733,103 @@ async fn apply_gallery_cache(db: &Db, ch: Change) -> Result<bool, String> {
 
     // Winning row merges field-wise: empty/zero/nil incoming values never
     // blank a field already stored.
-    let mut sets: Vec<String> = vec!["updated_at = CAST(? AS TIMESTAMPTZ)".to_string()];
+    let mut sets: Vec<&str> = vec![sql::get("sync.cache_set_updated_at")];
     let mut args: Vec<Arg> = vec![ts_arg(row.updated_at)];
     if !row.title.is_empty() {
-        sets.push("title = ?".to_string());
+        sets.push(sql::get("sync.cache_set_title"));
         args.push(Arg::Text(row.title.clone()));
     }
     if !row.title_jpn.is_empty() {
-        sets.push("title_jpn = ?".to_string());
+        sets.push(sql::get("sync.cache_set_title_jpn"));
         args.push(Arg::Text(row.title_jpn.clone()));
     }
     if !row.category.is_empty() {
-        sets.push("category = ?".to_string());
+        sets.push(sql::get("sync.cache_set_category"));
         args.push(Arg::Text(row.category.clone()));
     }
     if !row.thumbnail.is_empty() {
-        sets.push("thumbnail = ?".to_string());
+        sets.push(sql::get("sync.cache_set_thumbnail"));
         args.push(Arg::Text(row.thumbnail.clone()));
     }
     if row.page_count != 0 {
-        sets.push("page_count = ?".to_string());
+        sets.push(sql::get("sync.cache_set_page_count"));
         args.push(Arg::Int(row.page_count));
     }
     if row.rating != 0.0 {
-        sets.push("rating = ?".to_string());
+        sets.push(sql::get("sync.cache_set_rating"));
         args.push(Arg::Float(row.rating));
     }
     if row.rating_count != 0 {
-        sets.push("rating_count = ?".to_string());
+        sets.push(sql::get("sync.cache_set_rating_count"));
         args.push(Arg::Int(row.rating_count));
     }
     if !row.uploader.is_empty() {
-        sets.push("uploader = ?".to_string());
+        sets.push(sql::get("sync.cache_set_uploader"));
         args.push(Arg::Text(row.uploader.clone()));
     }
     if !row.posted.is_empty() {
-        sets.push("posted = ?".to_string());
+        sets.push(sql::get("sync.cache_set_posted"));
         args.push(Arg::Text(row.posted.clone()));
     }
     if let Some(ref posted_at) = row.posted_at {
-        sets.push("posted_at = CAST(? AS TIMESTAMPTZ)".to_string());
+        sets.push(sql::get("sync.cache_set_posted_at"));
         args.push(ts_arg(*posted_at));
     }
     if !row.language.is_empty() {
-        sets.push("language = ?".to_string());
+        sets.push(sql::get("sync.cache_set_language"));
         args.push(Arg::Text(row.language.clone()));
     }
     if row.translated {
-        sets.push("translated = ?".to_string());
+        sets.push(sql::get("sync.cache_set_translated"));
         args.push(Arg::Bool(true));
     }
     if !row.file_size.is_empty() {
-        sets.push("file_size = ?".to_string());
+        sets.push(sql::get("sync.cache_set_file_size"));
         args.push(Arg::Text(row.file_size.clone()));
     }
     if row.favorited != 0 {
-        sets.push("favorited = ?".to_string());
+        sets.push(sql::get("sync.cache_set_favorited"));
         args.push(Arg::Int(row.favorited));
     }
     if row.expunged {
-        sets.push("expunged = ?".to_string());
+        sets.push(sql::get("sync.cache_set_expunged"));
         args.push(Arg::Bool(true));
     }
     if !row.tags.is_empty() {
-        sets.push("tags = CAST(? AS JSONB)".to_string());
+        sets.push(sql::get("sync.cache_set_tags"));
         let v = serde_json::to_value(&row.tags).unwrap_or_else(|_| serde_json::json!([]));
         args.push(json_arg(&v));
     }
     if !row.pages.is_empty() {
-        sets.push("pages = CAST(? AS JSONB)".to_string());
+        sets.push(sql::get("sync.cache_set_pages"));
         let v = serde_json::to_value(&row.pages).unwrap_or_else(|_| serde_json::json!([]));
         args.push(json_arg(&v));
     }
     if !row.thumbnails.is_empty() {
-        sets.push("thumbnails = CAST(? AS JSONB)".to_string());
+        sets.push(sql::get("sync.cache_set_thumbnails"));
         let v = serde_json::to_value(&row.thumbnails).unwrap_or_else(|_| serde_json::json!([]));
         args.push(json_arg(&v));
     }
     if let Some(ref t) = row.meta_fetched_at {
-        sets.push("meta_fetched_at = CAST(? AS TIMESTAMPTZ)".to_string());
+        sets.push(sql::get("sync.cache_set_meta_fetched_at"));
         args.push(ts_arg(*t));
     }
     if let Some(ref t) = row.details_fetched_at {
-        sets.push("details_fetched_at = CAST(? AS TIMESTAMPTZ)".to_string());
+        sets.push(sql::get("sync.cache_set_details_fetched_at"));
         args.push(ts_arg(*t));
     }
     if let Some(ref t) = row.pages_fetched_at {
-        sets.push("pages_fetched_at = CAST(? AS TIMESTAMPTZ)".to_string());
+        sets.push(sql::get("sync.cache_set_pages_fetched_at"));
         args.push(ts_arg(*t));
     }
     if let Some(ref t) = row.thumbnail_fetched_at {
-        sets.push("thumbnail_fetched_at = CAST(? AS TIMESTAMPTZ)".to_string());
+        sets.push(sql::get("sync.cache_set_thumbnail_fetched_at"));
         args.push(ts_arg(*t));
     }
     args.push(Arg::Int(ch.gallery_id));
     args.push(Arg::Text(ch.token.clone()));
-    let sql = format!(
-        "UPDATE gallery_cache SET {} WHERE gallery_id = ? AND token = ?",
-        sets.join(", ")
-    );
+    let sets_sql = sets.join(", ");
+    let sql = sql::render("sync.update_gallery_cache", &[("sets", &sets_sql)]);
     db.execute(&sql, args)
         .await
         .map_err(|e| format!("update gallery cache: {e}"))?;
@@ -1849,8 +1839,6 @@ async fn apply_gallery_cache(db: &Db, ch: Change) -> Result<bool, String> {
 // ---------------------------------------------------------------------------
 // Snapshot export, delta reads, outbox pruning
 // ---------------------------------------------------------------------------
-
-const GALLERY_CACHE_SELECT_COLS: &str = "gallery_id, token, CAST(created_at AS TEXT) AS created_at, title, title_jpn, category, thumbnail, page_count, rating, rating_count, uploader, posted, CAST(posted_at AS TEXT) AS posted_at, language, CASE WHEN translated THEN CAST(1 AS BIGINT) ELSE CAST(0 AS BIGINT) END AS translated, file_size, favorited, CASE WHEN expunged THEN CAST(1 AS BIGINT) ELSE CAST(0 AS BIGINT) END AS expunged, COALESCE(CAST(tags AS TEXT), '') AS tags, COALESCE(CAST(pages AS TEXT), '') AS pages, COALESCE(CAST(thumbnails AS TEXT), '') AS thumbnails, CAST(meta_fetched_at AS TEXT) AS meta_fetched_at, CAST(details_fetched_at AS TEXT) AS details_fetched_at, CAST(pages_fetched_at AS TEXT) AS pages_fetched_at, CAST(thumbnail_fetched_at AS TEXT) AS thumbnail_fetched_at, CAST(updated_at AS TEXT) AS updated_at";
 
 fn wire_row_from_gallery_row(row: &AnyRow) -> Row {
     let tags: Vec<Tag> = serde_json::from_value(col_json(row, "tags")).unwrap_or_default();
@@ -1895,20 +1883,22 @@ fn wire_row_from_gallery_row(row: &AnyRow) -> Row {
 pub async fn export_snapshot(db: &Db, owner: Uuid) -> Result<Vec<Change>, String> {
     let progress_rows = db
         .fetch_all(
-            "SELECT user_id, gallery_id, token, current_page, progress, CASE WHEN completed THEN CAST(1 AS BIGINT) ELSE CAST(0 AS BIGINT) END AS completed, CAST(created_at AS TEXT) AS created_at, CAST(updated_at AS TEXT) AS updated_at FROM reading_progress WHERE user_id = ? ORDER BY gallery_id, token",
+            sql::get("sync.export_reading_progress"),
             vec![Arg::Blob(uuid_blob(owner))],
         )
         .await
         .map_err(|e| format!("export reading progress: {e}"))?;
     let bookshelf_rows = db
         .fetch_all(
-            "SELECT user_id, gallery_id, token, CAST(created_at AS TEXT) AS created_at, CAST(updated_at AS TEXT) AS updated_at FROM bookshelf WHERE user_id = ? ORDER BY gallery_id, token",
+            sql::get("sync.export_bookshelf"),
             vec![Arg::Blob(uuid_blob(owner))],
         )
         .await
         .map_err(|e| format!("export bookshelf: {e}"))?;
-    let cache_sql =
-        format!("SELECT {GALLERY_CACHE_SELECT_COLS} FROM gallery_cache ORDER BY gallery_id, token");
+    let cache_sql = sql::render(
+        "sync.export_gallery_cache",
+        &[("columns", sql::get("gallery_cache.columns"))],
+    );
     let cache_rows = db
         .fetch_all(&cache_sql, vec![])
         .await
@@ -1966,10 +1956,7 @@ pub async fn export_snapshot(db: &Db, owner: Uuid) -> Result<Vec<Change>, String
 /// Current instance-wide outbox maximum (0 when empty).
 pub async fn max_outbox_id(db: &Db) -> Result<i64, String> {
     let row = db
-        .fetch_one(
-            "SELECT COALESCE(MAX(id), 0) AS max_id FROM sync_change",
-            vec![],
-        )
+        .fetch_one(sql::get("sync.max_change_id"), vec![])
         .await
         .map_err(|e| format!("read outbox max id: {e}"))?;
     Ok(col_i64(&row, "max_id"))
@@ -2016,8 +2003,9 @@ async fn fetch_rows(db: &Db, keys: &[ChangeKey]) -> Result<HashMap<ChangeKey, Ro
         for id in &ids {
             args.push(Arg::Int(*id));
         }
-        let sql = format!(
-            "SELECT user_id, gallery_id, token, current_page, progress, CASE WHEN completed THEN CAST(1 AS BIGINT) ELSE CAST(0 AS BIGINT) END AS completed, CAST(created_at AS TEXT) AS created_at, CAST(updated_at AS TEXT) AS updated_at FROM reading_progress WHERE user_id IN ({user_ph}) AND gallery_id IN ({id_ph})"
+        let sql = sql::render(
+            "sync.fetch_reading_progress_many",
+            &[("user_ph", &user_ph), ("id_ph", &id_ph)],
         );
         let rows = db
             .fetch_all(&sql, args)
@@ -2075,8 +2063,9 @@ async fn fetch_rows(db: &Db, keys: &[ChangeKey]) -> Result<HashMap<ChangeKey, Ro
         for id in &ids {
             args.push(Arg::Int(*id));
         }
-        let sql = format!(
-            "SELECT user_id, gallery_id, token, CAST(created_at AS TEXT) AS created_at, CAST(updated_at AS TEXT) AS updated_at FROM bookshelf WHERE user_id IN ({user_ph}) AND gallery_id IN ({id_ph})"
+        let sql = sql::render(
+            "sync.fetch_bookshelf_many",
+            &[("user_ph", &user_ph), ("id_ph", &id_ph)],
         );
         let rows = db
             .fetch_all(&sql, args)
@@ -2123,8 +2112,12 @@ async fn fetch_rows(db: &Db, keys: &[ChangeKey]) -> Result<HashMap<ChangeKey, Ro
         }
         let id_ph = vec!["?"; ids.len()].join(", ");
         let args: Vec<Arg> = ids.iter().map(|id| Arg::Int(*id)).collect();
-        let sql = format!(
-            "SELECT {GALLERY_CACHE_SELECT_COLS} FROM gallery_cache WHERE gallery_id IN ({id_ph})"
+        let sql = sql::render(
+            "sync.fetch_gallery_cache_many",
+            &[
+                ("columns", sql::get("gallery_cache.columns")),
+                ("id_ph", &id_ph),
+            ],
         );
         let rows = db
             .fetch_all(&sql, args)
@@ -2157,7 +2150,7 @@ pub async fn read_changes_since(
     let max_id = max_outbox_id(db).await?;
     let rows = db
         .fetch_all(
-            "SELECT user_id, entity, gallery_id, token, op, CAST(changed_at AS TEXT) AS changed_at FROM sync_change WHERE id > ? AND (user_id = ? OR user_id = ?) ORDER BY id ASC",
+            sql::get("sync.changes_since"),
             vec![
                 Arg::Int(cursor),
                 Arg::Blob(uuid_blob(owner)),
@@ -2271,7 +2264,7 @@ pub async fn prune_outbox(
     }
     if prune_shared {
         db.execute(
-            "DELETE FROM sync_change WHERE id <= ? AND (user_id = ? OR user_id = ?)",
+            sql::get("sync.prune_changes_pair"),
             vec![
                 Arg::Int(cursor),
                 Arg::Blob(uuid_blob(owner)),
@@ -2282,7 +2275,7 @@ pub async fn prune_outbox(
         .map_err(|e| format!("prune outbox: {e}"))?;
     } else {
         db.execute(
-            "DELETE FROM sync_change WHERE id <= ? AND user_id = ?",
+            sql::get("sync.prune_changes_user"),
             vec![Arg::Int(cursor), Arg::Blob(uuid_blob(owner))],
         )
         .await
@@ -2433,7 +2426,7 @@ async fn authenticate_sync_key(
     let rows = svc
         .db
         .fetch_all(
-            "SELECT id, user_id, key_hash, CAST(expires_at AS TEXT) AS expires_at FROM user_sync_key WHERE key_prefix = ? AND status = ?",
+            sql::get("sync.sync_key_by_prefix"),
             vec![Arg::Text(prefix), Arg::Text(STATUS_ACTIVE.to_string())],
         )
         .await
@@ -2465,7 +2458,7 @@ async fn authenticate_sync_key(
     let user = svc
         .db
         .fetch_optional(
-            "SELECT role, username, status FROM users WHERE id = ?",
+            sql::get("sync.user_role_status"),
             vec![Arg::Blob(uuid_blob(user_id))],
         )
         .await
@@ -2482,7 +2475,7 @@ async fn authenticate_sync_key(
     let _ = svc
         .db
         .execute(
-            "UPDATE user_sync_key SET last_used_at = CAST(? AS TIMESTAMPTZ) WHERE id = ?",
+            sql::get("sync.touch_sync_key"),
             vec![ts_arg(now), Arg::Blob(uuid_blob(key_id))],
         )
         .await;
@@ -2709,7 +2702,7 @@ async fn handle_status(State(state): State<SharedState>) -> ApiResult {
             state
                 .db
                 .fetch_one(
-                    "SELECT COUNT(*) AS n FROM sync_change WHERE id > ?",
+                    sql::get("sync.count_changes_all"),
                     vec![Arg::Int(st.last_pushed_id)],
                 )
                 .await
@@ -2717,7 +2710,7 @@ async fn handle_status(State(state): State<SharedState>) -> ApiResult {
             state
                 .db
                 .fetch_one(
-                    "SELECT COUNT(*) AS n FROM sync_change WHERE id > ? AND (user_id = ? OR user_id = ?)",
+                    sql::get("sync.count_changes_pair"),
                     vec![
                         Arg::Int(st.last_pushed_id),
                         Arg::Blob(uuid_blob(cfg.user_id)),
@@ -2788,7 +2781,7 @@ async fn handle_user_key_list(
     let rows = state
         .db
         .fetch_all(
-            "SELECT id, name, key_prefix, status, CAST(expires_at AS TEXT) AS expires_at, CAST(last_used_at AS TEXT) AS last_used_at, CAST(created_at AS TEXT) AS created_at, CAST(revoked_at AS TEXT) AS revoked_at FROM user_sync_key WHERE user_id = ? ORDER BY created_at DESC",
+            sql::get("sync.list_sync_keys"),
             vec![Arg::Blob(uuid_blob(uid))],
         )
         .await
@@ -2862,7 +2855,7 @@ async fn handle_user_key_create(
     state
         .db
         .execute(
-            "INSERT INTO user_sync_key (id, user_id, name, key_hash, key_prefix, status, expires_at, last_used_at, created_at, revoked_at) VALUES (?, ?, ?, ?, ?, ?, CAST(? AS TIMESTAMPTZ), CAST(? AS TIMESTAMPTZ), CAST(? AS TIMESTAMPTZ), CAST(? AS TIMESTAMPTZ))",
+            sql::get("sync.insert_sync_key"),
             vec![
                 Arg::Blob(uuid_blob(id)),
                 Arg::Blob(uuid_blob(uid)),
@@ -2917,7 +2910,7 @@ async fn handle_user_key_rotate(
     let old = state
         .db
         .fetch_optional(
-            "SELECT name, CAST(expires_at AS TEXT) AS expires_at FROM user_sync_key WHERE id = ? AND user_id = ? LIMIT 1",
+            sql::get("sync.get_sync_key"),
             vec![Arg::Blob(uuid_blob(key_id)), Arg::Blob(uuid_blob(uid))],
         )
         .await
@@ -2942,9 +2935,7 @@ async fn handle_user_key_rotate(
         .begin()
         .await
         .map_err(|_| ApiError::internal("rotate sync key failed"))?;
-    let insert_sql = state.db.sql(
-        "INSERT INTO user_sync_key (id, user_id, name, key_hash, key_prefix, status, expires_at, last_used_at, created_at, revoked_at) VALUES (?, ?, ?, ?, ?, ?, CAST(? AS TIMESTAMPTZ), CAST(? AS TIMESTAMPTZ), CAST(? AS TIMESTAMPTZ), CAST(? AS TIMESTAMPTZ))",
-    );
+    let insert_sql = state.db.sql(sql::get("sync.insert_sync_key"));
     let insert_args = vec![
         Arg::Blob(uuid_blob(new_id)),
         Arg::Blob(uuid_blob(uid)),
@@ -2965,9 +2956,7 @@ async fn handle_user_key_rotate(
         crate::log_event!(Warn, "rotate sync key insert failed", "error" => e.to_string());
         return Err(ApiError::internal("rotate sync key failed"));
     }
-    let delete_sql = state
-        .db
-        .sql("DELETE FROM user_sync_key WHERE id = ? AND user_id = ?");
+    let delete_sql = state.db.sql(sql::get("sync.delete_sync_key"));
     if let Err(e) = crate::db::bind_args(
         sqlx::query(&delete_sql),
         vec![Arg::Blob(uuid_blob(key_id)), Arg::Blob(uuid_blob(uid))],
@@ -3022,7 +3011,7 @@ async fn handle_user_key_delete(
     let result = state
         .db
         .execute(
-            "DELETE FROM user_sync_key WHERE id = ? AND user_id = ?",
+            sql::get("sync.delete_sync_key"),
             vec![Arg::Blob(uuid_blob(key_id)), Arg::Blob(uuid_blob(uid))],
         )
         .await

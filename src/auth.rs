@@ -52,6 +52,7 @@ use crate::http::{
 use crate::models::{
     AdminUserJson, AdminUserUpdateRequest, CookieSummary, SessionResponse, UserJson,
 };
+use crate::sql;
 use crate::{log_event, logging};
 
 /// Access-token cookie name (also accepted on asset and EventSource requests).
@@ -298,7 +299,7 @@ impl AuthService {
     pub async fn ensure_admin(&self) -> Result<bool, String> {
         let row = self
             .db
-            .fetch_optional("SELECT COUNT(*) AS c FROM users", vec![])
+            .fetch_optional(sql::get("auth.count_users"), vec![])
             .await
             .map_err(|e| format!("count users: {e}"))?;
         let count = row.as_ref().map(|r| col_i64(r, "c")).unwrap_or(0);
@@ -319,7 +320,7 @@ impl AuthService {
         let now = Utc::now();
         self.db
             .execute(
-                "INSERT INTO users (id, username, password_hash, role, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, CAST(? AS TIMESTAMPTZ), CAST(? AS TIMESTAMPTZ))",
+                sql::get("auth.insert_user"),
                 vec![
                     Arg::Blob(uuid_blob(id)),
                     Arg::Text(self.cfg.admin_username.clone()),
@@ -339,7 +340,7 @@ impl AuthService {
     pub async fn is_initialized(&self) -> Result<bool, String> {
         let row = self
             .db
-            .fetch_optional("SELECT COUNT(*) AS c FROM users", vec![])
+            .fetch_optional(sql::get("auth.count_users"), vec![])
             .await
             .map_err(|e| format!("count users: {e}"))?;
         let count = row.as_ref().map(|r| col_i64(r, "c")).unwrap_or(0);
@@ -382,14 +383,14 @@ impl AuthService {
             now + chrono::Duration::seconds(self.cfg.refresh_expires_in_seconds());
         self.db
             .execute(
-                "DELETE FROM refresh_token WHERE user_id = ? AND expires_at < CAST(? AS TIMESTAMPTZ)",
+                sql::get("auth.delete_expired_refresh"),
                 vec![Arg::Blob(uuid_blob(user_id)), ts_arg(now)],
             )
             .await
             .map_err(|e| format!("clean expired refresh tokens: {e}"))?;
         self.db
             .execute(
-                "INSERT INTO refresh_token (id, user_id, token_hash, token_version, expires_at, created_at) VALUES (?, ?, ?, ?, CAST(? AS TIMESTAMPTZ), CAST(? AS TIMESTAMPTZ))",
+                sql::get("auth.insert_refresh"),
                 vec![
                     Arg::Blob(uuid_blob(Uuid::now_v7())),
                     Arg::Blob(uuid_blob(user_id)),
@@ -424,9 +425,7 @@ impl AuthService {
         }
         let hash = token_hash(raw);
         let mut tx = self.db.begin().await.map_err(|_| RotateError::Internal)?;
-        let select_sql = self.db.sql(
-            "SELECT id, user_id, token_version, COALESCE(CAST(expires_at AS TEXT), '') AS expires_at FROM refresh_token WHERE token_hash = ? LIMIT 1",
-        );
+        let select_sql = self.db.sql(sql::get("auth.find_refresh"));
         let row = bind_query(sqlx::query(&select_sql), vec![Arg::Text(hash.clone())])
             .fetch_optional(&mut *tx)
             .await
@@ -458,9 +457,7 @@ impl AuthService {
         let now = Utc::now();
         let refresh_expires =
             now + chrono::Duration::seconds(self.cfg.refresh_expires_in_seconds());
-        let delete_sql = self
-            .db
-            .sql("DELETE FROM refresh_token WHERE id = ? AND token_hash = ?");
+        let delete_sql = self.db.sql(sql::get("auth.delete_refresh"));
         let deleted = bind_query(
             sqlx::query(&delete_sql),
             vec![Arg::Blob(uuid_blob(refresh_id)), Arg::Text(hash)],
@@ -474,7 +471,7 @@ impl AuthService {
         tx_exec(
             &mut tx,
             &self.db,
-            "INSERT INTO refresh_token (id, user_id, token_hash, token_version, expires_at, created_at) VALUES (?, ?, ?, ?, CAST(? AS TIMESTAMPTZ), CAST(? AS TIMESTAMPTZ))",
+            sql::get("auth.insert_refresh"),
             vec![
                 Arg::Blob(uuid_blob(Uuid::now_v7())),
                 Arg::Blob(uuid_blob(user.id)),
@@ -578,7 +575,7 @@ impl AuthService {
         let result = self
             .db
             .execute(
-                "UPDATE users SET totp_last_step = ?, updated_at = CAST(? AS TIMESTAMPTZ) WHERE id = ? AND totp_last_step < ?",
+                sql::get("auth.update_totp_last_step"),
                 vec![
                     Arg::Int(step),
                     ts_arg(now),
@@ -620,7 +617,7 @@ impl AuthService {
             let result = self
                 .db
                 .execute(
-                    "UPDATE users SET recovery_code_hashes = CAST(? AS JSONB), recovery_codes_version = recovery_codes_version + 1, updated_at = CAST(? AS TIMESTAMPTZ) WHERE id = ? AND recovery_codes_version = ?",
+                    sql::get("auth.update_recovery_used"),
                     vec![
                         Arg::Text(encoded),
                         ts_arg(now),
@@ -667,7 +664,7 @@ pub async fn resolve_jwt_secret(
     }
     let row = db
         .fetch_optional(
-            "SELECT \"value\" FROM app_setting WHERE \"key\" = ? LIMIT 1",
+            sql::get("auth.get_setting"),
             vec![Arg::Text("auth.jwt_secret".to_string())],
         )
         .await
@@ -683,7 +680,7 @@ pub async fn resolve_jwt_secret(
     match row {
         None => {
             db.execute(
-                "INSERT INTO app_setting (\"key\", \"value\", updated_at) VALUES (?, ?, CAST(? AS TIMESTAMPTZ))",
+                sql::get("auth.insert_setting"),
                 vec![
                     Arg::Text("auth.jwt_secret".to_string()),
                     Arg::Text(secret.clone()),
@@ -695,7 +692,7 @@ pub async fn resolve_jwt_secret(
         }
         Some(_) => {
             db.execute(
-                "UPDATE app_setting SET \"value\" = ?, updated_at = CAST(? AS TIMESTAMPTZ) WHERE \"key\" = ?",
+                sql::get("auth.update_setting"),
                 vec![
                     Arg::Text(secret.clone()),
                     ts_arg(now),
@@ -748,8 +745,6 @@ async fn tx_fetch_optional(
         .await
 }
 
-const USER_COLUMNS: &str = "id, username, password_hash, role, status, token_version, totp_secret_ciphertext, CASE WHEN totp_enabled THEN CAST(1 AS BIGINT) ELSE CAST(0 AS BIGINT) END AS totp_enabled, COALESCE(CAST(totp_confirmed_at AS TEXT), '') AS totp_confirmed_at, COALESCE(CAST(recovery_code_hashes AS TEXT), '') AS recovery_code_hashes, recovery_codes_version, CAST(created_at AS TEXT) AS created_at, CAST(updated_at AS TEXT) AS updated_at";
-
 fn parse_recovery_hashes(raw: &str) -> Vec<String> {
     if raw.trim().is_empty() {
         return Vec::new();
@@ -785,7 +780,10 @@ fn db_time_or_epoch(row: &AnyRow, column: &str) -> DateTime<Utc> {
 }
 
 async fn fetch_user_by_id(db: &Db, id: Uuid) -> Result<Option<UserRecord>, sqlx::Error> {
-    let sql = format!("SELECT {USER_COLUMNS} FROM users WHERE id = ? LIMIT 1");
+    let sql = sql::render(
+        "auth.user_by_id",
+        &[("columns", sql::get("auth.user_columns"))],
+    );
     let row = db
         .fetch_optional(&sql, vec![Arg::Blob(uuid_blob(id))])
         .await?;
@@ -796,7 +794,10 @@ async fn fetch_active_user_by_username(
     db: &Db,
     username: &str,
 ) -> Result<Option<UserRecord>, sqlx::Error> {
-    let sql = format!("SELECT {USER_COLUMNS} FROM users WHERE username = ? AND status = ? LIMIT 1");
+    let sql = sql::render(
+        "auth.user_by_username_status",
+        &[("columns", sql::get("auth.user_columns"))],
+    );
     let row = db
         .fetch_optional(
             &sql,
@@ -814,7 +815,10 @@ async fn tx_fetch_user_by_id(
     db: &Db,
     id: Uuid,
 ) -> Result<Option<UserRecord>, sqlx::Error> {
-    let sql = format!("SELECT {USER_COLUMNS} FROM users WHERE id = ? LIMIT 1");
+    let sql = sql::render(
+        "auth.user_by_id",
+        &[("columns", sql::get("auth.user_columns"))],
+    );
     let row = tx_fetch_optional(tx, db, &sql, vec![Arg::Blob(uuid_blob(id))]).await?;
     Ok(row.as_ref().map(user_from_row))
 }
@@ -1408,8 +1412,6 @@ fn passkey_from_row(row: &AnyRow) -> PasskeyRow {
     }
 }
 
-const PASSKEY_COLUMNS: &str = "id, user_id, name, COALESCE(CAST(transports AS TEXT), '') AS transports, CASE WHEN clone_warning THEN CAST(1 AS BIGINT) ELSE CAST(0 AS BIGINT) END AS clone_warning, CASE WHEN backup_eligible THEN CAST(1 AS BIGINT) ELSE CAST(0 AS BIGINT) END AS backup_eligible, CASE WHEN backup_state THEN CAST(1 AS BIGINT) ELSE CAST(0 AS BIGINT) END AS backup_state, CASE WHEN user_verified THEN CAST(1 AS BIGINT) ELSE CAST(0 AS BIGINT) END AS user_verified, sign_count, credential_json, CAST(created_at AS TEXT) AS created_at, COALESCE(CAST(last_used_at AS TEXT), '') AS last_used_at";
-
 fn passkey_json(row: &PasskeyRow) -> PasskeyJson {
     PasskeyJson {
         id: row.id.to_string(),
@@ -1425,8 +1427,10 @@ fn passkey_json(row: &PasskeyRow) -> PasskeyJson {
 }
 
 async fn fetch_passkeys_for_user(db: &Db, user_id: Uuid) -> Result<Vec<PasskeyRow>, sqlx::Error> {
-    let sql =
-        format!("SELECT {PASSKEY_COLUMNS} FROM passkey WHERE user_id = ? ORDER BY created_at ASC");
+    let sql = sql::render(
+        "auth.passkeys_by_user",
+        &[("columns", sql::get("auth.passkey_columns"))],
+    );
     let rows = db
         .fetch_all(&sql, vec![Arg::Blob(uuid_blob(user_id))])
         .await?;
@@ -1602,7 +1606,7 @@ pub async fn handle_register(
     if let Err(err) = state
         .db
         .execute(
-            "INSERT INTO users (id, username, password_hash, role, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, CAST(? AS TIMESTAMPTZ), CAST(? AS TIMESTAMPTZ))",
+            sql::get("auth.insert_user"),
             vec![
                 Arg::Blob(uuid_blob(id)),
                 Arg::Text(username.clone()),
@@ -1700,7 +1704,7 @@ pub async fn handle_logout(
     if tx_exec(
         &mut tx,
         &state.db,
-        "UPDATE users SET token_version = token_version + 1, updated_at = CAST(? AS TIMESTAMPTZ) WHERE id = ?",
+        sql::get("auth.bump_token_version"),
         vec![ts_arg(Utc::now()), Arg::Blob(uuid_blob(principal.id))],
     )
     .await
@@ -1711,7 +1715,7 @@ pub async fn handle_logout(
     if tx_exec(
         &mut tx,
         &state.db,
-        "DELETE FROM refresh_token WHERE user_id = ?",
+        sql::get("auth.delete_refresh_user"),
         vec![Arg::Blob(uuid_blob(principal.id))],
     )
     .await
@@ -1825,7 +1829,7 @@ pub async fn handle_passkey_rename(
     let updated = match state
         .db
         .execute(
-            "UPDATE passkey SET name = ? WHERE id = ? AND user_id = ?",
+            sql::get("auth.rename_passkey"),
             vec![
                 Arg::Text(name),
                 Arg::Blob(uuid_blob(id)),
@@ -1840,7 +1844,10 @@ pub async fn handle_passkey_rename(
     if updated.rows_affected() == 0 {
         return error_json(StatusCode::NOT_FOUND, "passkey not found");
     }
-    let sql = format!("SELECT {PASSKEY_COLUMNS} FROM passkey WHERE id = ? AND user_id = ? LIMIT 1");
+    let sql = sql::render(
+        "auth.passkey_by_id_user",
+        &[("columns", sql::get("auth.passkey_columns"))],
+    );
     let row = match state
         .db
         .fetch_optional(
@@ -1871,7 +1878,7 @@ pub async fn handle_passkey_delete(
     let deleted = match state
         .db
         .execute(
-            "DELETE FROM passkey WHERE id = ? AND user_id = ?",
+            sql::get("auth.delete_passkey"),
             vec![Arg::Blob(uuid_blob(id)), Arg::Blob(uuid_blob(principal.id))],
         )
         .await
@@ -2096,7 +2103,7 @@ pub async fn handle_passkey_register_finish(
     let inserted = state
         .db
         .execute(
-            "INSERT INTO passkey (id, user_id, credential_id, public_key, attestation_type, attestation_format, transports, aaguid, sign_count, clone_warning, backup_eligible, backup_state, user_present, user_verified, name, credential_json, created_at, last_used_at) VALUES (?, ?, ?, ?, ?, ?, CAST(? AS JSONB), ?, ?, ?, ?, ?, ?, ?, ?, ?, CAST(? AS TIMESTAMPTZ), NULL)",
+            sql::get("auth.insert_passkey"),
             vec![
                 Arg::Blob(uuid_blob(id)),
                 Arg::Blob(uuid_blob(principal.id)),
@@ -2249,7 +2256,10 @@ pub async fn handle_passkey_login_finish(
         }
     };
     let credential_id = credential.get_credential_id().to_vec();
-    let sql = format!("SELECT {PASSKEY_COLUMNS} FROM passkey WHERE credential_id = ? LIMIT 1");
+    let sql = sql::render(
+        "auth.passkey_by_credential",
+        &[("columns", sql::get("auth.passkey_columns"))],
+    );
     let row = match state
         .db
         .fetch_optional(&sql, vec![Arg::Blob(credential_id)])
@@ -2354,7 +2364,7 @@ pub async fn handle_passkey_login_finish(
     if let Err(err) = state
         .db
         .execute(
-            "UPDATE passkey SET credential_json = ?, sign_count = ?, clone_warning = ?, backup_state = ?, user_present = ?, user_verified = ?, last_used_at = CAST(? AS TIMESTAMPTZ) WHERE id = ?",
+            sql::get("auth.update_passkey_login"),
             vec![
                 Arg::Blob(updated_json),
                 Arg::Int(new_sign_count),
@@ -2505,7 +2515,7 @@ pub async fn handle_totp_setup(
     if state
         .db
         .execute(
-            "UPDATE users SET totp_secret_ciphertext = ?, totp_enabled = ?, totp_last_step = 0, totp_confirmed_at = NULL, recovery_code_hashes = CAST(? AS JSONB), recovery_codes_version = recovery_codes_version + 1, updated_at = CAST(? AS TIMESTAMPTZ) WHERE id = ?",
+            sql::get("auth.reset_totp_setup"),
             vec![
                 Arg::Text(sealed),
                 Arg::Bool(false),
@@ -2595,7 +2605,7 @@ pub async fn handle_totp_enable(
     if state
         .db
         .execute(
-            "UPDATE users SET totp_enabled = ?, totp_confirmed_at = CAST(? AS TIMESTAMPTZ), recovery_code_hashes = CAST(? AS JSONB), recovery_codes_version = recovery_codes_version + 1, updated_at = CAST(? AS TIMESTAMPTZ) WHERE id = ?",
+            sql::get("auth.confirm_totp"),
             vec![
                 Arg::Bool(true),
                 ts_arg(now),
@@ -2671,7 +2681,7 @@ pub async fn handle_totp_disable(
     if state
         .db
         .execute(
-            "UPDATE users SET totp_secret_ciphertext = ?, totp_enabled = ?, totp_last_step = 0, totp_confirmed_at = NULL, recovery_code_hashes = CAST(? AS JSONB), recovery_codes_version = recovery_codes_version + 1, updated_at = CAST(? AS TIMESTAMPTZ) WHERE id = ?",
+            sql::get("auth.reset_totp_setup"),
             vec![
                 Arg::Text(String::new()),
                 Arg::Bool(false),
@@ -2746,7 +2756,7 @@ pub async fn handle_totp_recovery_codes(
     if state
         .db
         .execute(
-            "UPDATE users SET recovery_code_hashes = CAST(? AS JSONB), recovery_codes_version = recovery_codes_version + 1, updated_at = CAST(? AS TIMESTAMPTZ) WHERE id = ?",
+            sql::get("auth.refresh_recovery_codes"),
             vec![
                 Arg::Text(recovery_hashes_json(&hashes)),
                 ts_arg(now),
@@ -3155,7 +3165,7 @@ async fn other_admin_exists(state: &SharedState, except: Uuid) -> bool {
     let row = state
         .db
         .fetch_optional(
-            "SELECT COUNT(*) AS c FROM users WHERE role = ? AND status = ? AND id <> ?",
+            sql::get("auth.count_other_admins"),
             vec![
                 Arg::Text(ROLE_ADMIN.to_string()),
                 Arg::Text(STATUS_ACTIVE.to_string()),
@@ -3176,7 +3186,10 @@ pub async fn handle_admin_user_list(
     if let Err(resp) = require_admin(principal) {
         return resp;
     }
-    let sql = format!("SELECT {USER_COLUMNS} FROM users ORDER BY id ASC");
+    let sql = sql::render(
+        "auth.user_list",
+        &[("columns", sql::get("auth.user_columns"))],
+    );
     let rows = match state.db.fetch_all(&sql, vec![]).await {
         Ok(rows) => rows,
         Err(_) => return error_json(StatusCode::INTERNAL_SERVER_ERROR, "list users failed"),
@@ -3252,7 +3265,7 @@ pub async fn handle_admin_user_create(
     if let Err(err) = state
         .db
         .execute(
-            "INSERT INTO users (id, username, password_hash, role, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, CAST(? AS TIMESTAMPTZ), CAST(? AS TIMESTAMPTZ))",
+            sql::get("auth.insert_user"),
             vec![
                 Arg::Blob(uuid_blob(id)),
                 Arg::Text(username.clone()),
@@ -3375,29 +3388,29 @@ pub async fn handle_admin_user_update(
     let mut sets: Vec<&str> = Vec::new();
     let mut args: Vec<Arg> = Vec::new();
     if let Some(username) = new_username {
-        sets.push("username = ?");
+        sets.push(sql::get("auth.user_set_username"));
         args.push(Arg::Text(username));
     }
     if let Some(hash) = new_password_hash {
-        sets.push("password_hash = ?");
+        sets.push(sql::get("auth.user_set_password_hash"));
         args.push(Arg::Text(hash));
     }
     if let Some(role) = new_role {
-        sets.push("role = ?");
+        sets.push(sql::get("auth.user_set_role"));
         args.push(Arg::Text(role));
     }
     if let Some(status) = new_status {
-        sets.push("status = ?");
+        sets.push(sql::get("auth.user_set_status"));
         args.push(Arg::Text(status));
     }
     if revoke {
-        sets.push("token_version = token_version + 1");
+        sets.push(sql::get("auth.user_set_token_version"));
     }
-    sets.push("updated_at = CAST(? AS TIMESTAMPTZ)");
+    sets.push(sql::get("auth.user_set_updated_at"));
     args.push(ts_arg(Utc::now()));
     args.push(Arg::Blob(uuid_blob(id)));
     let updates = sets.join(", ");
-    let sql = format!("UPDATE users SET {updates} WHERE id = ?");
+    let sql = sql::render("auth.update_user", &[("sets", &updates)]);
     if let Err(err) = state.db.execute(&sql, args).await {
         if Db::is_unique_violation(&err) {
             return error_json(StatusCode::CONFLICT, "username already exists");
@@ -3456,9 +3469,9 @@ pub async fn handle_admin_user_status(
         );
     }
     let sql = if body.status == STATUS_DISABLED {
-        "UPDATE users SET status = ?, token_version = token_version + 1, updated_at = CAST(? AS TIMESTAMPTZ) WHERE id = ?"
+        sql::get("auth.disable_user_status")
     } else {
-        "UPDATE users SET status = ?, updated_at = CAST(? AS TIMESTAMPTZ) WHERE id = ?"
+        sql::get("auth.enable_user_status")
     };
     if state
         .db
@@ -3516,7 +3529,7 @@ async fn delete_user_data(db: &Db, uid: Uuid) -> Result<(), String> {
         "user_sync_key",
     ];
     for table in tables {
-        let sql = format!("DELETE FROM {table} WHERE user_id = ?");
+        let sql = sql::render("auth.delete_user_table", &[("table", table)]);
         tx_exec(&mut tx, db, &sql, vec![Arg::Blob(uuid_blob(uid))])
             .await
             .map_err(|_| "delete user data failed".to_string())?;
@@ -3524,7 +3537,7 @@ async fn delete_user_data(db: &Db, uid: Uuid) -> Result<(), String> {
     tx_exec(
         &mut tx,
         db,
-        "DELETE FROM user_setting WHERE user_id = ?",
+        sql::get("auth.delete_user_setting"),
         vec![Arg::Blob(uuid_blob(uid))],
     )
     .await
@@ -3532,7 +3545,7 @@ async fn delete_user_data(db: &Db, uid: Uuid) -> Result<(), String> {
     let deleted = tx_exec(
         &mut tx,
         db,
-        "DELETE FROM users WHERE id = ?",
+        sql::get("auth.delete_user"),
         vec![Arg::Blob(uuid_blob(uid))],
     )
     .await
