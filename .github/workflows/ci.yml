@@ -1,0 +1,390 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  # ------------------------------------------------------------
+  # Rust backend: fmt / clippy / tests / release build
+  # ------------------------------------------------------------
+  backend-test:
+    name: Backend Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: rust-backend
+          cache-on-failure: true
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Cargo check (all targets)
+        run: cargo check --all-targets
+
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Unit, contract and migration tests (SQLite)
+        run: cargo test --all-targets
+
+      - name: Documentation tests
+        run: cargo test --doc
+
+      - name: Build pure-WebP variant
+        run: cargo check --all-targets --no-default-features --features pureonly
+
+      - name: WebP codec parity and limits (pureonly)
+        run: bash scripts/bench_webp.sh
+
+      - name: Clippy pure-WebP variant
+        run: cargo clippy --all-targets --no-default-features --features pureonly -- -D warnings
+
+      - name: Benchmark guard (release hot paths)
+        run: bash scripts/bench_guard.sh
+
+      - name: Release build
+        run: cargo build --release --bins
+
+  # ------------------------------------------------------------
+  # Frontend: lint / unit tests / build / e2e
+  # ------------------------------------------------------------
+  frontend-test:
+    name: Frontend Tests
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Cache Bun downloads
+        uses: actions/cache@v6
+        with:
+          path: ~/.bun/install/cache
+          key: ${{ runner.os }}-bun-${{ hashFiles('frontend/bun.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-bun-
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Cache Playwright browsers
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ runner.os }}-playwright-${{ hashFiles('frontend/bun.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-playwright-
+
+      - name: Lint, unit tests, build and install Playwright
+        run: |
+          set -uo pipefail
+          log_dir="$RUNNER_TEMP/ci-logs"
+          rm -rf "$log_dir"
+          mkdir -p "$log_dir"
+          run_task() {
+            local name="$1"
+            shift
+            local rc=0
+            "$@" >"$log_dir/$name.log" 2>&1 || rc=$?
+            printf '=== %s (exit %s) ===\n' "$name" "$rc"
+            cat "$log_dir/$name.log"
+            return "$rc"
+          }
+          run_task lint bun run lint & p_lint=$!
+          run_task test bun run test & p_test=$!
+          run_task build env VITE_API_BASE_URL="" bun run build & p_build=$!
+          run_task playwright bunx playwright install --with-deps chromium & p_pw=$!
+          fail=0
+          wait "$p_lint" || fail=1
+          wait "$p_test" || fail=1
+          wait "$p_build" || fail=1
+          wait "$p_pw" || fail=1
+          exit "$fail"
+
+      - name: Reader e2e (pages + loading regression)
+        run: |
+          bun e2e/reader-pages.mjs
+          EXPECT_FIXED=1 bun e2e/repro-reader-loading.mjs
+
+  # ------------------------------------------------------------
+  # Image publish on main / manual runs.
+  # ------------------------------------------------------------
+  docker-publish:
+    name: Build and Push Docker Image
+    if: github.event_name != 'pull_request'
+    needs:
+      - backend-test
+      - frontend-test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    timeout-minutes: 45
+    outputs:
+      tags: ${{ steps.meta.outputs.tags }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+
+      - name: Tag database cache key
+        id: tag-db
+        run: echo "rev=$(date -u +%Y%m%d)" >> "$GITHUB_OUTPUT"
+
+      - name: Image name (lowercase namespace)
+        id: base
+        run: |
+          set -euo pipefail
+          echo "name=ghcr.io/$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')/manga-reader-rs" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Image metadata
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ steps.base.outputs.name }}
+          tags: |
+            type=ref,event=branch
+            type=sha
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Build and push
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=manga-reader-rs
+          cache-to: type=gha,scope=manga-reader-rs,mode=max
+          build-args: |
+            TAG_DB_REV=${{ steps.tag-db.outputs.rev }}
+          provenance: false
+          sbom: false
+
+  # ------------------------------------------------------------
+  # WebP native vs pure backend runtime validation.
+  # ------------------------------------------------------------
+  webp-native-runtime:
+    name: WebP Native Runtime
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Tag database cache key
+        id: tag-db
+        run: echo "rev=$(date -u +%Y%m%d)" >> "$GITHUB_OUTPUT"
+
+      - name: Build runtime image with static webp binding
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          load: true
+          tags: manga-reader:webp-native
+          cache-from: type=gha,scope=manga-reader-rs-webp
+          cache-to: type=gha,scope=manga-reader-rs-webp,mode=max
+          build-args: |
+            TAG_DB_REV=${{ steps.tag-db.outputs.rev }}
+
+      - name: Assert the runtime image needs no system libwebp or compiler
+        run: |
+          set -euo pipefail
+          docker run --rm --entrypoint /bin/sh manga-reader:webp-native -c '
+            set -eu
+            if apk info -e libwebp >/dev/null 2>&1 || apk info -e libwebpdemux >/dev/null 2>&1; then
+              echo "system libwebp present in the runtime image" >&2
+              exit 1
+            fi
+            if [ -e /usr/lib/libwebp.so ] || [ -e /usr/lib/libwebpdemux.so ]; then
+              echo "libwebp loader symlink present in the runtime image" >&2
+              exit 1
+            fi
+            if command -v gcc >/dev/null 2>&1 || command -v cc >/dev/null 2>&1; then
+              echo "compiler found in the runtime image" >&2
+              exit 1
+            fi
+          '
+
+      - name: Inspect the binary interpreter
+        run: |
+          set -euo pipefail
+          container="$(docker create manga-reader:webp-native)"
+          trap 'docker rm -f "$container" >/dev/null 2>&1 || true' EXIT
+          docker cp "$container:/app/manga-reader" ./manga-reader
+          if readelf -l ./manga-reader | grep -q 'interpreter'; then
+            readelf -l ./manga-reader | awk '/interpreter/'
+            readelf -l ./manga-reader | grep -q 'ld-musl'
+          else
+            echo "statically linked binary (no program interpreter)"
+          fi
+
+      - name: Native backend starts and serves
+        run: |
+          set -euo pipefail
+          docker run -d --name webp-native --env LOG_LEVEL=info -p 18080:8080 manga-reader:webp-native
+          trap 'docker logs webp-native || true; docker rm -f webp-native >/dev/null 2>&1 || true' EXIT
+          healthy=
+          for _ in $(seq 1 45); do
+            if curl -fsS http://127.0.0.1:18080/healthz >/dev/null 2>&1; then healthy=1; break; fi
+            sleep 1
+          done
+          if [ -z "$healthy" ]; then
+            docker ps -a >&2
+            docker logs webp-native >&2 || true
+            exit 1
+          fi
+          curl -fsS http://127.0.0.1:18080/healthz
+          docker logs webp-native 2>&1 | tee native.log
+          grep -q '"msg":"WebP backend: libwebp"' native.log
+          grep -q '"backend":"libwebp"' native.log
+          grep -q '"binding":"webp"' native.log
+          grep -q '"library":"libwebp (static via webp crate)"' native.log
+
+      - name: Build pureonly runtime variant
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          load: true
+          tags: manga-reader:webp-pureonly
+          cache-from: type=gha,scope=manga-reader-rs-webp
+          build-args: |
+            TAG_DB_REV=${{ steps.tag-db.outputs.rev }}
+            PURE_WEBP_BUILD=1
+
+      - name: Pureonly startup, explicit rust, and rejected modes
+        run: |
+          set -euo pipefail
+          set +e
+          docker run --rm --env LOG_LEVEL=info --env WEBP_BACKEND=rust manga-reader:webp-native >forced-rust.log 2>&1
+          code=$?
+          set -e
+          cat forced-rust.log
+          if [ "$code" -eq 0 ]; then
+            echo "WEBP_BACKEND=rust on a native build exited 0" >&2
+            exit 1
+          fi
+          grep -q 'requires a binary built with the pureonly' forced-rust.log
+
+          set +e
+          docker run --rm --env LOG_LEVEL=info --env WEBP_BACKEND=libwebp manga-reader:webp-pureonly >forced-libwebp.log 2>&1
+          code=$?
+          set -e
+          cat forced-libwebp.log
+          if [ "$code" -eq 0 ]; then
+            echo "WEBP_BACKEND=libwebp in a pureonly build exited 0" >&2
+            exit 1
+          fi
+          grep -q 'WEBP_BACKEND=libwebp' forced-libwebp.log
+          grep -q 'pureonly' forced-libwebp.log
+
+          docker run -d --name webp-pure --env LOG_LEVEL=info -p 18081:8080 manga-reader:webp-pureonly
+          trap 'docker logs webp-pure || true; docker logs webp-forced || true; docker rm -f webp-pure webp-forced >/dev/null 2>&1 || true' EXIT
+          healthy=
+          for _ in $(seq 1 45); do
+            if curl -fsS http://127.0.0.1:18081/healthz >/dev/null 2>&1; then healthy=1; break; fi
+            sleep 1
+          done
+          if [ -z "$healthy" ]; then
+            docker logs webp-pure >&2 || true
+            exit 1
+          fi
+          curl -fsS http://127.0.0.1:18081/healthz
+          docker logs webp-pure 2>&1 | tee pure.log
+          grep -q '"level":"WARN"' pure.log
+          grep -q '"msg":"WebP backend: rust"' pure.log
+          grep -q '"reason":"built with pureonly feature"' pure.log
+
+          docker run -d --name webp-forced --env LOG_LEVEL=info --env WEBP_BACKEND=rust -p 18082:8080 manga-reader:webp-pureonly
+          healthy=
+          for _ in $(seq 1 45); do
+            if curl -fsS http://127.0.0.1:18082/healthz >/dev/null 2>&1; then healthy=1; break; fi
+            sleep 1
+          done
+          if [ -z "$healthy" ]; then
+            docker logs webp-forced >&2 || true
+            exit 1
+          fi
+          curl -fsS http://127.0.0.1:18082/healthz
+          docker logs webp-forced 2>&1 | tee forced-pure.log
+          grep -q '"msg":"WebP backend: rust"' forced-pure.log
+          grep -q '"reason":"built with pureonly feature"' forced-pure.log
+
+  summary:
+    name: Job Summary
+    needs:
+      - backend-test
+      - frontend-test
+      - docker-publish
+      - webp-native-runtime
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Write job summary
+        env:
+          BACKEND_RESULT: ${{ needs.backend-test.result }}
+          FRONTEND_RESULT: ${{ needs.frontend-test.result }}
+          DOCKER_PUBLISH_RESULT: ${{ needs.docker-publish.result }}
+          WEBP_NATIVE_RESULT: ${{ needs.webp-native-runtime.result }}
+        run: |
+          {
+            echo "## CI Summary"
+            echo
+            echo "| Job | Result |"
+            echo "| --- | --- |"
+            echo "| Backend Tests | ${BACKEND_RESULT} |"
+            echo "| Frontend Tests | ${FRONTEND_RESULT} |"
+            echo "| Build and Push Docker Image | ${DOCKER_PUBLISH_RESULT} |"
+            echo "| WebP Native Runtime | ${WEBP_NATIVE_RESULT} |"
+          } >> "$GITHUB_STEP_SUMMARY"

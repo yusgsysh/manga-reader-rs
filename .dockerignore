@@ -1,0 +1,21 @@
+# Build context for the root Dockerfile (single image: frontend + backend).
+.git
+.github
+.forgejo
+.playwright-mcp
+deploy
+**/*.md
+docker-compose.yml
+frontend/node_modules
+frontend/dist
+frontend/e2e
+target
+data
+*.db
+*.db-wal
+*.db-shm
+.env
+.env.*
+secrets
+web/dist/*
+!web/dist/.gitkeep

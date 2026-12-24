@@ -1,0 +1,119 @@
+# Manga Reader - Docker Compose
+#
+# 前置：复制 .env.example 为 .env。JWT_SECRET 可留空（首次启动自动生成并
+# 持久化到数据库，见 docs/deployment.md）；公网部署或需要固定密钥时再设置。
+# 初始管理员可写在这里，也可以留空后在 /setup 页面创建。
+# ExHentai Cookie 按用户在应用「设置」中配置。
+#
+# 启动：
+#   docker compose up -d
+#
+# 更新镜像：
+#   docker compose pull
+#   docker compose up -d
+#
+# 拓扑（单镜像）：
+#   backend (Rust/axum :8080, 对外发布 5173)
+#     ├── 静态前端（构建时 embed 进二进制，不外挂静态文件）
+#     ├── /api/* 与 SPA 回退同进程处理
+#     ├── JWT 多用户认证（JWT_SECRET 可选：空则首启生成入库）
+#     ├── 用户级同步 Key（数据库管理，在设置页按账号创建）
+#     ├── Metrics Token / 回环限制
+#     └── 数据卷 backend_data → /app/data
+#
+# 公网部署：JWT 登录必须置于 HTTPS 之后；PostgreSQL / MinIO 默认仅绑定回环地址，
+# 不发布公网端口（见 README「公网部署」）。
+
+services:
+  backend:
+    image: ghcr.io/yusgsysh/manga-reader-rs:latest
+
+    init: true
+
+    env_file:
+      - .env
+
+    ports:
+      - "127.0.0.1:5173:8080"
+
+    environment:
+      # 容器内必须监听所有接口，宿主侧由 ports 的 127.0.0.1 限制。
+      EHENTAI_PORT: ":8080"
+      MANGA_READER_DB_PATH: /app/data/manga-reader.db
+
+      # JWT 用户登录（多用户，必填）
+      # 生成密钥：openssl rand -hex 32
+      JWT_SECRET: ${JWT_SECRET:-}
+      JWT_ISSUER: ${JWT_ISSUER:-manga-reader}
+      JWT_EXPIRES_IN: ${JWT_EXPIRES_IN:-1h}
+      ADMIN_USERNAME: ${ADMIN_USERNAME:-admin}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+      MANGA_READER_AUTH_COOKIE_SECURE: ${MANGA_READER_AUTH_COOKIE_SECURE:-auto}
+      MANGA_READER_WEBAUTHN_RP_ID: ${MANGA_READER_WEBAUTHN_RP_ID:-}
+      MANGA_READER_WEBAUTHN_RP_NAME: ${MANGA_READER_WEBAUTHN_RP_NAME:-Manga Reader}
+      MANGA_READER_WEBAUTHN_RP_ORIGINS: ${MANGA_READER_WEBAUTHN_RP_ORIGINS:-}
+      MANGA_READER_TOTP_ISSUER: ${MANGA_READER_TOTP_ISSUER:-Manga Reader}
+
+      # Metrics 内部接口（独立 Token；未设置时仅回环访问）
+      MANGA_READER_METRICS_ENABLED: ${MANGA_READER_METRICS_ENABLED:-true}
+      MANGA_READER_METRICS_TOKEN: ${MANGA_READER_METRICS_TOKEN:-}
+
+      # 同步宿主（用户级同步 Key 在数据库管理，不使用环境变量）
+      MANGA_READER_SYNC_ENABLED: ${MANGA_READER_SYNC_ENABLED:-true}
+      MANGA_READER_SYNC_REQUEST_TIMEOUT: ${MANGA_READER_SYNC_REQUEST_TIMEOUT:-30s}
+
+      # HTTP 代理（出站走代理，.env 中的 HTTP_PROXY/HTTPS_PROXY/NO_PROXY）
+      # 未设置时为空，视为未配置代理即直连
+      HTTP_PROXY: ${HTTP_PROXY:-}
+      HTTPS_PROXY: ${HTTPS_PROXY:-}
+      NO_PROXY: ${NO_PROXY:-}
+
+      # ZIP 归档存储（可选，独立于图片缓存，见 .env.example）
+      ZIP_ENABLED: ${ZIP_ENABLED:-false}
+      ZIP_PROVIDER: ${ZIP_PROVIDER:-minio}
+      ZIP_ENDPOINT: ${ZIP_ENDPOINT:-}
+      ZIP_REGION: ${ZIP_REGION:-}
+      ZIP_BUCKET: ${ZIP_BUCKET:-}
+      ZIP_ACCESS_KEY: ${ZIP_ACCESS_KEY:-}
+      ZIP_SECRET_KEY: ${ZIP_SECRET_KEY:-}
+      ZIP_USE_SSL: ${ZIP_USE_SSL:-true}
+      ZIP_PREFIX: ${ZIP_PREFIX:-archives/}
+      ZIP_CONCURRENCY: ${ZIP_CONCURRENCY:-4}
+      ZIP_PART_SIZE: ${ZIP_PART_SIZE:-}
+      ZIP_PRESIGN_DOWNLOAD: ${ZIP_PRESIGN_DOWNLOAD:-false}
+      ZIP_PRESIGN_EXPIRY: ${ZIP_PRESIGN_EXPIRY:-15m}
+
+    volumes:
+      - backend_data:/app/data
+
+    # 局域网内 MinIO / EhTagTranslation 等主机名解析（按需修改）
+    # extra_hosts:
+    #   - "storage.09270721.xyz:192.168.1.100"
+
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    # Classic (non-swarm) resource keys: `deploy.resources.limits` conflicts
+    # with `pids_limit` in recent Compose versions.
+    pids_limit: 512
+    cpus: "1.0"
+
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/healthz"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+    stop_grace_period: 30s
+    restart: unless-stopped
+
+volumes:
+  backend_data:

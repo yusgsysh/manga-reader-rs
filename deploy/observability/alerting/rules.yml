@@ -1,0 +1,75 @@
+# Manga Reader 告警规则。
+#
+# 由 docker-compose.yml 里的 configs.prometheus_rules 挂进
+# /etc/prometheus/rules/，并由 prometheus.yml 的 rule_files 装载。
+# 查看：Prometheus http://localhost:9090/alerts
+#
+# 阈值是自部署单实例的经验值，按机器规格与实际流量调。
+
+groups:
+  - name: manga-reader
+    rules:
+      # ---- 抓取与自身可用性 ----
+      - alert: ScrapeTargetDown
+        expr: up{job="manga-reader"} == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "backend /metrics 抓取失败"
+          description: "Prometheus 已连续 2 分钟抓不到 {{ $labels.instance }} 的 /metrics。"
+
+      - alert: App5xxRatioHigh
+        expr: |
+          sum(rate(http_requests_total{status_code=~"5..",route!~"/metrics|/healthz"}[5m]))
+            /
+          sum(rate(http_requests_total{route!~"/metrics|/healthz"}[5m]))
+            > 0.05
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "应用 5xx 比例超过 5%"
+          description: "近 5 分钟 5xx 比例 {{ $value | humanizePercentage }}（已排除 /metrics 与 /healthz）。"
+
+      # ---- 上游 ExHentai 状态 ----
+      - alert: UpstreamSadPanda
+        expr: sum(rate(exhentai_upstream_classification_total{outcome="sad_panda"}[5m])) > 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "上游返回 sad panda 页面"
+          description: "近 2 分钟持续出现 sad panda 判定，说明会话/凭据对上游不可用。"
+
+      - alert: UpstreamIPBanned
+        expr: sum(rate(exhentai_upstream_classification_total{outcome="ip_banned"}[5m])) > 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "上游 IP 被临时封禁"
+          description: "近 2 分钟持续出现 IP ban 判定，需降低抓取频率或更换出口。"
+
+      - alert: UpstreamInflightSaturated
+        expr: exhentai_upstream_inflight_requests >= 20
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "上游在途请求并发升高"
+          description: "在途上游请求已连续 5 分钟达到 20，检查上游延迟与并发。"
+
+      # ---- MinIO 图片缓存 ----
+      - alert: MinIOErrorRateHigh
+        expr: |
+          rate(minio_cache_requests_total{result="error"}[5m])
+            /
+          rate(minio_cache_requests_total[5m])
+            > 0.1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "MinIO 操作错误率超过 10%"
+          description: "近 5 分钟错误占比 {{ $value | humanizePercentage }}（miss 不算错误）。"
