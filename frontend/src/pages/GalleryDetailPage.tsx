@@ -139,8 +139,6 @@ export function GalleryDetailPage() {
     );
   }
 
-  const togglePending = add.isPending || remove.isPending;
-
   const handleToggle = () => {
     if (inShelf) {
       remove.mutate(undefined, {
@@ -352,8 +350,6 @@ export function GalleryDetailPage() {
               <Button
                 variant={inShelf ? "secondary" : "outline"}
                 onClick={handleToggle}
-                disabled={togglePending}
-                aria-busy={togglePending}
                 aria-label={inShelf ? "从书架移除" : "加入书架"}
               >
                 <BookmarkSimple
