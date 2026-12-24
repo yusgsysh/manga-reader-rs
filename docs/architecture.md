@@ -15,8 +15,10 @@ ZIP objects, React SPA embedded into the same binary through `build.rs` and
   (`max_retries = -1`, `request_interval = 0`). Application code adds cookie
   injection, permanent-4xx classification, one-shot sad-panda/igneous healing
   per client, allowlisted cross-host redirects and response body caps. Session
-  cookies pin the Extended list layout (`sl=dm_2`) and drop `sk`/`uconfig`;
-  tag preferences live in `tag_preference` and sync separately.
+  cookies pin the Extended list layout (`sl=dm_2`); user-supplied `sk`/`uconfig`
+  are never stored, while upstream-issued settings cookies are re-acquired in
+  memory per session. Tag preferences live in `tag_preference` and sync
+  separately.
 - Image decoding is CPU-heavy and runs in-process; decoded sprites are shared
   through a small in-memory LRU bounded by TTL and entry count only.
 - SQLite is single-writer and cannot back multiple instances. Multi-instance

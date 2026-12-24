@@ -125,17 +125,8 @@ impl CookieJarState {
         LAYOUT_COOKIE_NAME,
     ];
 
-    /// Cookies owned by account settings or display configuration are not
-    /// part of the session: layout is pinned via `sl` below, and tag
-    /// preferences are persisted separately by the application.
-    const IGNORED: [&'static str; 2] = ["sk", "uconfig"];
-
     fn fixed_value(name: &str) -> Option<&'static str> {
         (name == LAYOUT_COOKIE_NAME).then_some(EXTENDED_LAYOUT_COOKIE_VALUE)
-    }
-
-    fn ignored(name: &str) -> bool {
-        Self::IGNORED.contains(&name)
     }
 
     fn from_config(cfg: &CookieConfig) -> Self {
@@ -153,7 +144,7 @@ impl CookieJarState {
 
     fn set(&mut self, name: &str, value: &str, expires_at: Option<Instant>) {
         let name = name.trim();
-        if name.is_empty() || !valid_cookie_name(name) || Self::ignored(name) {
+        if name.is_empty() || !valid_cookie_name(name) {
             return;
         }
         let fixed = Self::fixed_value(name);
@@ -194,7 +185,7 @@ impl CookieJarState {
     }
 
     fn remove(&mut self, name: &str) -> bool {
-        if Self::fixed_value(name).is_some() || Self::ignored(name) {
+        if Self::fixed_value(name).is_some() {
             return false;
         }
         self.cookies.remove(name).is_some()
@@ -209,11 +200,7 @@ impl CookieJarState {
             return;
         };
         let name = name.trim();
-        if name.is_empty()
-            || !valid_cookie_name(name)
-            || Self::fixed_value(name).is_some()
-            || Self::ignored(name)
-        {
+        if name.is_empty() || !valid_cookie_name(name) || Self::fixed_value(name).is_some() {
             return;
         }
         let value = normalize_cookie_value(value);
@@ -633,6 +620,18 @@ impl UserSession {
             }
         })
     }
+
+    /// Visits the account home page so the upstream can issue session-scoped
+    /// settings cookies such as `sk`. They stay only in this in-memory jar
+    /// (never persisted or exposed) and are forwarded on later requests.
+    pub async fn warm_session_cookies(&self) -> Result<(), String> {
+        // ExHentai has no `/home.php`; the E-Hentai account page accepts the
+        // shared session cookies and issues the settings-key cookie.
+        let target = format!("{EHENTAI_URL}/home.php");
+        let response = self.request(Method::GET, &target).await?;
+        self.absorb_response_headers(response.headers()).await;
+        Ok(())
+    }
 }
 
 #[derive(Clone)]
@@ -714,7 +713,9 @@ impl Service {
             if !cfg.is_valid() {
                 return Err(ERR_NOT_CONFIGURED.to_string());
             }
-            UserSession::new(&site, &cfg)?
+            let session = UserSession::new(&site, &cfg)?;
+            let _ = session.warm_session_cookies().await;
+            session
         };
         self.cache(user_id, session.clone(), sealed, site);
         Ok(session)
@@ -1099,20 +1100,21 @@ mod tests {
     }
 
     #[test]
-    fn jar_drops_sk_and_uconfig_from_user_and_upstream_cookies() {
+    fn jar_ignores_user_sk_but_keeps_server_issued_settings_cookies() {
         let raw = "ipb_member_id=1; ipb_pass_hash=x; sk=secret; uconfig=xr_1280";
         let mut state = CookieJarState::from_config(&parse_cookie_string(raw));
         let now = Instant::now();
-        state.set("sk", "from-sdk", None);
-        state.set("uconfig", "stale", Some(now + Duration::from_secs(60)));
-        state.update_from_set_cookie("sk=fresh; Max-Age=3600", now);
-        state.update_from_set_cookie("uconfig=dm_e; Max-Age=3600", now);
         let header = state.header_value(now).expect("cookie header");
         assert!(header.contains("ipb_member_id=1"));
         assert!(header.contains("sl=dm_2"));
         assert!(!header.contains("sk="));
         assert!(!header.contains("uconfig="));
-        assert!(!state.remove("sk"));
-        assert!(!state.remove("uconfig"));
+
+        state.set("uconfig", "from-sdk", None);
+        state.update_from_set_cookie("sk=fresh; Max-Age=3600", now);
+        let header = state.header_value(now).expect("cookie header");
+        assert!(header.contains("sk=fresh"));
+        assert!(header.contains("uconfig=from-sdk"));
+        assert!(state.remove("uconfig"));
     }
 }

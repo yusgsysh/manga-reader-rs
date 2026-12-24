@@ -564,9 +564,10 @@ pub fn normalize_cookie_value(value: &str) -> String {
     v.trim().to_string()
 }
 
-/// Parses browser cookie fields accepted by the application. `sk` and
-/// `uconfig` are deliberately ignored: list layout is pinned through the
-/// session jar's `sl` cookie and tag preferences are maintained separately.
+/// Parses browser cookie fields accepted by the application. User-supplied
+/// `sk` and `uconfig` are deliberately ignored: list layout is pinned through
+/// the session jar's `sl` cookie, tag preferences are maintained separately,
+/// and upstream-issued settings cookies are re-acquired per session.
 pub fn parse_cookie_string(raw: &str) -> CookieConfig {
     let mut cfg = CookieConfig::default();
     for pair in raw.split(';') {

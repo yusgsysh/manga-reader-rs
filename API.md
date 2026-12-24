@@ -282,10 +282,12 @@ credential fields and only `site` changes just the site preference. On
 galleries anonymously. `exhentai` still requires `ipb_member_id` and
 `ipb_pass_hash`.
 
-`sk` and `uconfig` are intentionally ignored and never stored or forwarded.
-List pages are pinned to the Extended layout with the session's fixed
-`sl=dm_2` cookie; tag preferences are maintained separately through
-`/api/tag-settings` and its source sync.
+User-supplied `sk` and `uconfig` fields are ignored and never persisted or
+exposed in the API. Each configured session fetches `home.php` once to obtain
+the upstream-issued settings cookies (`sk`, `uconfig`) and keeps them only in
+the in-memory cookie jar, forwarding them with later requests so account tag
+and watched state stays attached. List pages are pinned to the Extended
+layout with the session's fixed `sl=dm_2` cookie.
 
 Cookie responses contain only a non-secret summary:
 

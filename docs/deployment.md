@@ -119,9 +119,10 @@ network. Check, in order:
    response; re-saving the cookie in Settings skips that round trip.
 3. The egress IP is blocked. Datacenter IPs and public proxies are often
    rejected; change egress or configure `HTTPS_PROXY`.
-4. `sk` and `uconfig` are ignored and never cause sad panda. List layout is
-   pinned to Extended via the fixed `sl=dm_2` cookie; tag preferences are
-   stored in `tag_preference` and synced separately.
+4. User-supplied `sk`/`uconfig` are ignored and never cause sad panda. List
+   layout is pinned to Extended via the fixed `sl=dm_2` cookie; the session
+   re-acquires upstream settings cookies (`sk`/`uconfig`) in memory from
+   `home.php`, and tag preferences are stored in `tag_preference` separately.
 
 `MANGA_READER_TRUSTED_PROXIES` must name the reverse-proxy CIDRs; otherwise
 `ClientIP()` sees the proxy for every request and per-IP limits degrade. It is
