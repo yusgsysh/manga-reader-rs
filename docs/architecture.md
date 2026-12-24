@@ -10,7 +10,7 @@ ZIP objects, React SPA embedded into the same binary through `build.rs` and
 - One process keeps the transaction boundary, deployment unit and debug path
   short, which matches the self-hosted single-team target.
 - Upstream HTML parsing is delegated exclusively to the pinned
-  `e-hentai-parser` SDK (`tag = "v0.1.1"`). The SDK runs inside
+  `e-hentai-parser` SDK (`tag = "v0.1.2"`). The SDK runs inside
   `spawn_blocking`; its internal retries and rate limits are disabled
   (`max_retries = -1`, `request_interval = 0`). Application code adds cookie
   injection, permanent-4xx classification, one-shot sad-panda/igneous healing
