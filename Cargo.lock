@@ -699,8 +699,8 @@ checksum = "1aaf95b3e5c8f23aa320147307562d361db0ae0d51242340f558153b4eb2439b"
 
 [[package]]
 name = "e-hentai-parser"
-version = "0.1.2"
-source = "git+https://github.com/yusgsysh/e-hentai-parser-rs?tag=v0.1.2#a032d21ccf65474b440927e4db74a66cecc216e5"
+version = "0.1.1"
+source = "git+https://github.com/yusgsysh/e-hentai-parser-rs?tag=v0.1.1#9e15d29a97ee609093c94f27ca49ece1e7ae0d69"
 dependencies = [
  "html5ever",
  "httpdate",
