@@ -58,13 +58,14 @@ RUN set -eux; \
     cargo build --release --bin manga-reader --bin reset-admin
 
 COPY src ./src
+COPY sql ./sql
 COPY web ./web
 # Replace the placeholder with the real bundle produced above.
 RUN rm -rf web/dist && mkdir -p web/dist
 COPY --from=frontend /app/dist ./web/dist
 # COPY preserves source timestamps; touch so Cargo rebuilds the crate and
 # reruns build.rs to embed the real sources and frontend bundle.
-RUN find src web/dist -type f -exec touch {} \; && touch build.rs
+RUN find src web/dist sql -type f -exec touch {} \; && touch build.rs
 
 # The default build links libwebp statically through the webp crate (vendored
 # C sources compiled by libwebp-sys in this builder stage). PURE_WEBP_BUILD=1
