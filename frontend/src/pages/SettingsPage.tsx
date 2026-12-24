@@ -71,7 +71,7 @@ const COOKIE_STATUS_LABELS: Record<CookieSummary["status"], string> = {
 };
 
 interface CookieField {
-  id: "ipb_member_id" | "ipb_pass_hash" | "igneous" | "sk";
+  id: "ipb_member_id" | "ipb_pass_hash" | "igneous";
   label: string;
   required: boolean;
   value: string;
@@ -91,7 +91,6 @@ function CookieSection() {
   const [ipbMemberId, setIpbMemberId] = useState("");
   const [ipbPassHash, setIpbPassHash] = useState("");
   const [igneous, setIgneous] = useState("");
-  const [sk, setSk] = useState("");
   const [site, setSite] = useState<ExhentaiSite>("e-hentai");
   const [applied, setApplied] = useState<CookieSummary | null>(null);
   const current = query.data;
@@ -105,7 +104,7 @@ function CookieSection() {
   const hasPassHash = ipbPassHash.trim() !== "";
   const credentialsComplete = hasMemberId && hasPassHash;
   const credentialsPartial = hasMemberId !== hasPassHash;
-  const hasOptional = igneous.trim() !== "" || sk.trim() !== "";
+  const hasOptional = igneous.trim() !== "";
   const siteChanged = site !== (current?.site ?? "e-hentai");
   // E-Hentai serves public galleries anonymously, so a cookie is optional
   // there; ExHentai still needs a session.
@@ -117,7 +116,6 @@ function CookieSection() {
         ipb_member_id: ipbMemberId.trim(),
         ipb_pass_hash: ipbPassHash.trim(),
         igneous: igneous.trim(),
-        sk: sk.trim(),
         site,
       }),
     onSuccess: (data) => {
@@ -125,7 +123,6 @@ function CookieSection() {
       setIpbMemberId("");
       setIpbPassHash("");
       setIgneous("");
-      setSk("");
       toast.success("Cookie 设置已保存");
     },
     onError: (error) => toast.error("保存 Cookie 失败", error),
@@ -153,7 +150,6 @@ function CookieSection() {
       setIpbMemberId("");
       setIpbPassHash("");
       setIgneous("");
-      setSk("");
       toast.success("已清除 ExHentai Cookie");
     },
     onError: (error) => toast.error("清除 Cookie 失败", error),
@@ -191,14 +187,6 @@ function CookieSection() {
       onChange: setIgneous,
       placeholder: "可选，例如 a1b2c3d4e5",
     },
-    {
-      id: "sk",
-      label: "sk",
-      required: false,
-      value: sk,
-      onChange: setSk,
-      placeholder: "可选，部分账号需要",
-    },
   ];
 
   return (
@@ -227,8 +215,7 @@ function CookieSection() {
               </span>
               {configured && (
                 <span className="text-xs text-kumo-subtle">
-                  igneous {summary?.has_igneous ? "已提供" : "缺失"} · sk{" "}
-                  {summary?.has_sk ? "已提供" : "缺失"}
+                  igneous {summary?.has_igneous ? "已提供" : "缺失"}
                 </span>
               )}
             </div>

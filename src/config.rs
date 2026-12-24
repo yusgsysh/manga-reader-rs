@@ -108,7 +108,6 @@ pub struct CookieConfig {
     pub ipb_member_id: String,
     pub ipb_pass_hash: String,
     pub igneous: String,
-    pub sk: String,
 }
 
 impl CookieConfig {
@@ -127,14 +126,11 @@ impl CookieConfig {
         if !other.igneous.is_empty() {
             out.igneous = other.igneous.clone();
         }
-        if !other.sk.is_empty() {
-            out.sk = other.sk.clone();
-        }
         out
     }
 
     pub fn encode(&self) -> String {
-        let mut parts = Vec::with_capacity(4);
+        let mut parts = Vec::with_capacity(3);
         if !self.ipb_member_id.is_empty() {
             parts.push(format!("ipb_member_id={}", self.ipb_member_id));
         }
@@ -143,9 +139,6 @@ impl CookieConfig {
         }
         if !self.igneous.is_empty() {
             parts.push(format!("igneous={}", self.igneous));
-        }
-        if !self.sk.is_empty() {
-            parts.push(format!("sk={}", self.sk));
         }
         parts.join("; ")
     }
@@ -571,6 +564,9 @@ pub fn normalize_cookie_value(value: &str) -> String {
     v.trim().to_string()
 }
 
+/// Parses browser cookie fields accepted by the application. `sk` and
+/// `uconfig` are deliberately ignored: list layout is pinned through the
+/// session jar's `sl` cookie and tag preferences are maintained separately.
 pub fn parse_cookie_string(raw: &str) -> CookieConfig {
     let mut cfg = CookieConfig::default();
     for pair in raw.split(';') {
@@ -587,7 +583,6 @@ pub fn parse_cookie_string(raw: &str) -> CookieConfig {
             "ipb_member_id" => cfg.ipb_member_id = value,
             "ipb_pass_hash" => cfg.ipb_pass_hash = value,
             "igneous" => cfg.igneous = value,
-            "sk" => cfg.sk = value,
             _ => {}
         }
     }

@@ -10,7 +10,6 @@ export interface CookieSummary {
   verified_at?: string;
   updated_at?: string;
   has_igneous: boolean;
-  has_sk: boolean;
 }
 
 interface CookieUpdate {
@@ -18,7 +17,6 @@ interface CookieUpdate {
   ipb_member_id?: string;
   ipb_pass_hash?: string;
   igneous?: string;
-  sk?: string;
   site?: ExhentaiSite;
 }
 

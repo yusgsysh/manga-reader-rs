@@ -20,7 +20,7 @@ use uuid::Uuid;
 
 use crate::config::{parse_cookie_string, CookieConfig};
 use crate::crypto;
-use crate::db::{self, Arg, Db};
+use crate::db::{self, col_blob, col_str, ts_arg, Arg, Db};
 
 /// Missing cookie credentials marker returned by [`Service::client`].
 pub const ERR_NOT_CONFIGURED: &str = "exhentai cookie is not configured";
@@ -83,7 +83,6 @@ pub struct Summary {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<DateTime<Utc>>,
     pub has_igneous: bool,
-    pub has_sk: bool,
 }
 
 impl From<Summary> for crate::models::CookieSummary {
@@ -95,7 +94,6 @@ impl From<Summary> for crate::models::CookieSummary {
             verified_at: value.verified_at,
             updated_at: value.updated_at,
             has_igneous: value.has_igneous,
-            has_sk: value.has_sk,
         }
     }
 }
@@ -120,16 +118,24 @@ pub struct CookieJarState {
 }
 
 impl CookieJarState {
-    const KNOWN: [&'static str; 5] = [
+    const KNOWN: [&'static str; 4] = [
         "ipb_member_id",
         "ipb_pass_hash",
         "igneous",
-        "sk",
         LAYOUT_COOKIE_NAME,
     ];
 
+    /// Cookies owned by account settings or display configuration are not
+    /// part of the session: layout is pinned via `sl` below, and tag
+    /// preferences are persisted separately by the application.
+    const IGNORED: [&'static str; 2] = ["sk", "uconfig"];
+
     fn fixed_value(name: &str) -> Option<&'static str> {
         (name == LAYOUT_COOKIE_NAME).then_some(EXTENDED_LAYOUT_COOKIE_VALUE)
+    }
+
+    fn ignored(name: &str) -> bool {
+        Self::IGNORED.contains(&name)
     }
 
     fn from_config(cfg: &CookieConfig) -> Self {
@@ -137,7 +143,6 @@ impl CookieJarState {
         state.set("ipb_member_id", &cfg.ipb_member_id, None);
         state.set("ipb_pass_hash", &cfg.ipb_pass_hash, None);
         state.set("igneous", &cfg.igneous, None);
-        state.set("sk", &cfg.sk, None);
         state.set(LAYOUT_COOKIE_NAME, EXTENDED_LAYOUT_COOKIE_VALUE, None);
         state
     }
@@ -148,7 +153,7 @@ impl CookieJarState {
 
     fn set(&mut self, name: &str, value: &str, expires_at: Option<Instant>) {
         let name = name.trim();
-        if name.is_empty() || !valid_cookie_name(name) {
+        if name.is_empty() || !valid_cookie_name(name) || Self::ignored(name) {
             return;
         }
         let fixed = Self::fixed_value(name);
@@ -189,7 +194,7 @@ impl CookieJarState {
     }
 
     fn remove(&mut self, name: &str) -> bool {
-        if Self::fixed_value(name).is_some() {
+        if Self::fixed_value(name).is_some() || Self::ignored(name) {
             return false;
         }
         self.cookies.remove(name).is_some()
@@ -204,7 +209,11 @@ impl CookieJarState {
             return;
         };
         let name = name.trim();
-        if name.is_empty() || !valid_cookie_name(name) || Self::fixed_value(name).is_some() {
+        if name.is_empty()
+            || !valid_cookie_name(name)
+            || Self::fixed_value(name).is_some()
+            || Self::ignored(name)
+        {
             return;
         }
         let value = normalize_cookie_value(value);
@@ -288,13 +297,6 @@ impl CookieJarState {
             .unwrap_or(false)
     }
 
-    fn has_sk(&self, now: Instant) -> bool {
-        self.cookies
-            .get("sk")
-            .map(|c| !c.value.is_empty() && !c.is_expired(now))
-            .unwrap_or(false)
-    }
-
     fn pairs(&self, now: Instant) -> Vec<(String, String)> {
         let mut out = Vec::with_capacity(self.cookies.len());
         for (name, c) in &self.cookies {
@@ -310,7 +312,6 @@ impl CookieJarState {
 struct JarSnapshot {
     header: Option<String>,
     has_igneous: bool,
-    has_sk: bool,
 }
 
 fn snapshot_of(state: &CookieJarState) -> JarSnapshot {
@@ -318,7 +319,6 @@ fn snapshot_of(state: &CookieJarState) -> JarSnapshot {
     JarSnapshot {
         header: state.header_value(now),
         has_igneous: state.has_igneous(now),
-        has_sk: state.has_sk(now),
     }
 }
 
@@ -456,13 +456,6 @@ impl UserSession {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .has_igneous
-    }
-
-    pub fn has_sk(&self) -> bool {
-        self.snapshot
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .has_sk
     }
 
     /// Stores cookies from response `Set-Cookie` headers and returns the jar's
@@ -763,7 +756,6 @@ impl Service {
                 verified_at: None,
                 updated_at: None,
                 has_igneous: false,
-                has_sk: false,
             });
         };
         let mut summary = Summary {
@@ -781,13 +773,11 @@ impl Service {
             verified_at: row.cookie_verified_at,
             updated_at: row.updated_at,
             has_igneous: false,
-            has_sk: false,
         };
         if !row.cookie_ciphertext.is_empty() {
             if let Ok(plain) = self.open(&row.cookie_ciphertext) {
                 let cfg = parse_cookie_string(&plain);
                 summary.has_igneous = !cfg.igneous.is_empty();
-                summary.has_sk = !cfg.sk.is_empty();
             }
         }
         Ok(summary)
@@ -839,6 +829,49 @@ impl Service {
         }
         self.invalidate(user_id);
         self.summary(user_id).await
+    }
+
+    /// Rewrites legacy encrypted session cookies without ignored fields such
+    /// as `sk` and `uconfig`. Returns how many rows were updated.
+    pub async fn scrub_legacy_cookies(&self) -> Result<usize, String> {
+        let rows = self
+            .db
+            .fetch_all(
+                "SELECT user_id, cookie_ciphertext FROM user_setting WHERE cookie_ciphertext <> ''",
+                vec![],
+            )
+            .await
+            .map_err(|e| format!("list stored cookies: {e}"))?;
+        let mut updated = 0usize;
+        for row in rows {
+            let sealed = col_str(&row, "cookie_ciphertext");
+            let Ok(plain) = self.open(&sealed) else {
+                continue;
+            };
+            let cfg = parse_cookie_string(&plain);
+            if !cfg.is_valid() {
+                continue;
+            }
+            let normalized = cfg.encode();
+            if normalized == plain {
+                continue;
+            }
+            let sealed_new = self.seal(&normalized)?;
+            let now = Utc::now();
+            self.db
+                .execute(
+                    "UPDATE user_setting SET cookie_ciphertext = ?, updated_at = CAST(? AS TIMESTAMPTZ) WHERE user_id = ?",
+                    vec![
+                        Arg::Text(sealed_new),
+                        ts_arg(now),
+                        Arg::Blob(col_blob(&row, "user_id")),
+                    ],
+                )
+                .await
+                .map_err(|e| format!("scrub stored cookie: {e}"))?;
+            updated += 1;
+        }
+        Ok(updated)
     }
 
     /// Removes stored credentials and the cached session.
@@ -1042,7 +1075,10 @@ mod tests {
         state.set("sl", "dm_0", Some(now + Duration::from_secs(3600)));
         assert!(!state.remove("sl"));
         assert_eq!(state.header_value(now).as_deref(), Some("sl=dm_2"));
-        assert_eq!(state.pairs(now), vec![("sl".to_string(), "dm_2".to_string())]);
+        assert_eq!(
+            state.pairs(now),
+            vec![("sl".to_string(), "dm_2".to_string())]
+        );
     }
 
     #[test]
@@ -1058,5 +1094,25 @@ mod tests {
         assert!(header.contains("ipb_member_id=1"));
         assert!(header.contains("ipb_pass_hash=x"));
         assert!(header.contains("sl=dm_2"));
+        assert!(!header.contains("sk="));
+        assert!(!header.contains("uconfig="));
+    }
+
+    #[test]
+    fn jar_drops_sk_and_uconfig_from_user_and_upstream_cookies() {
+        let raw = "ipb_member_id=1; ipb_pass_hash=x; sk=secret; uconfig=xr_1280";
+        let mut state = CookieJarState::from_config(&parse_cookie_string(raw));
+        let now = Instant::now();
+        state.set("sk", "from-sdk", None);
+        state.set("uconfig", "stale", Some(now + Duration::from_secs(60)));
+        state.update_from_set_cookie("sk=fresh; Max-Age=3600", now);
+        state.update_from_set_cookie("uconfig=dm_e; Max-Age=3600", now);
+        let header = state.header_value(now).expect("cookie header");
+        assert!(header.contains("ipb_member_id=1"));
+        assert!(header.contains("sl=dm_2"));
+        assert!(!header.contains("sk="));
+        assert!(!header.contains("uconfig="));
+        assert!(!state.remove("sk"));
+        assert!(!state.remove("uconfig"));
     }
 }

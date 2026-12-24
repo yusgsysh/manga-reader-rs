@@ -2888,8 +2888,6 @@ struct CookieBody {
     #[serde(default)]
     igneous: String,
     #[serde(default)]
-    sk: String,
-    #[serde(default)]
     site: String,
 }
 
@@ -2905,9 +2903,6 @@ impl CookieBody {
         if !self.igneous.trim().is_empty() {
             cfg.igneous = self.igneous.trim().to_string();
         }
-        if !self.sk.trim().is_empty() {
-            cfg.sk = self.sk.trim().to_string();
-        }
         parse_cookie_string(&cfg.encode())
     }
 
@@ -2916,7 +2911,6 @@ impl CookieBody {
             || !self.ipb_member_id.trim().is_empty()
             || !self.ipb_pass_hash.trim().is_empty()
             || !self.igneous.trim().is_empty()
-            || !self.sk.trim().is_empty()
     }
 }
 

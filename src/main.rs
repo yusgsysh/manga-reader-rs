@@ -64,6 +64,15 @@ async fn run() -> Result<(), String> {
     cfg.auth.jwt_secret = secret.clone();
 
     let user_cookies = Arc::new(usercookie::Service::new(db.clone(), &secret));
+    match user_cookies.scrub_legacy_cookies().await {
+        Ok(scrubbed) if scrubbed > 0 => {
+            log_event!(Info, "removed legacy cookie settings from stored sessions");
+        }
+        Ok(_) => {}
+        Err(err) => {
+            log_event!(Warn, "could not scrub legacy cookie settings", "error" => err.as_str());
+        }
+    }
     let auth_service = AuthService::new(db.clone(), cfg.auth.clone(), secret.clone());
     let created_admin = auth_service.ensure_admin().await?;
     if created_admin {
@@ -567,7 +576,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "cookie put: {body}");
         assert_eq!(body["configured"], true);
         assert_eq!(body["has_igneous"], true);
-        assert_eq!(body["has_sk"], true);
+        assert!(body.get("has_sk").is_none());
         let body_text = body.to_string();
         assert!(!body_text.contains("secretpasshash"));
         let (status, _, body) = call(

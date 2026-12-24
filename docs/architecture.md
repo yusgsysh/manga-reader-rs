@@ -10,11 +10,13 @@ ZIP objects, React SPA embedded into the same binary through `build.rs` and
 - One process keeps the transaction boundary, deployment unit and debug path
   short, which matches the self-hosted single-team target.
 - Upstream HTML parsing is delegated exclusively to the pinned
-  `e-hentai-parser` SDK (`tag = "v0.1.2"`). The SDK runs inside
+  `e-hentai-parser` SDK (`tag = "v0.1.1"`). The SDK runs inside
   `spawn_blocking`; its internal retries and rate limits are disabled
   (`max_retries = -1`, `request_interval = 0`). Application code adds cookie
   injection, permanent-4xx classification, one-shot sad-panda/igneous healing
-  per client, allowlisted cross-host redirects and response body caps.
+  per client, allowlisted cross-host redirects and response body caps. Session
+  cookies pin the Extended list layout (`sl=dm_2`) and drop `sk`/`uconfig`;
+  tag preferences live in `tag_preference` and sync separately.
 - Image decoding is CPU-heavy and runs in-process; decoded sprites are shared
   through a small in-memory LRU bounded by TTL and entry count only.
 - SQLite is single-writer and cannot back multiple instances. Multi-instance

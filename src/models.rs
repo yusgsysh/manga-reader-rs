@@ -439,7 +439,6 @@ pub struct CookieSummary {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<DateTime<Utc>>,
     pub has_igneous: bool,
-    pub has_sk: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Default)]

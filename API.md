@@ -269,17 +269,23 @@ All routes are scoped to the JWT user.
 | Method | Path | Body |
 |--------|------|------|
 | GET | `/api/settings/cookie` | - |
-| PUT | `/api/settings/cookie` | `{ "cookie"?: "ipb_member_id=...; ...", "ipb_member_id"?, "ipb_pass_hash"?, "igneous"?, "sk"?, "site"? }` |
+| PUT | `/api/settings/cookie` | `{ "cookie"?: "ipb_member_id=...; ...", "ipb_member_id"?, "ipb_pass_hash"?, "igneous"?, "site"? }` |
 | DELETE | `/api/settings/cookie` | - |
 | POST | `/api/settings/cookie/verify` | - |
 
-Cookie settings accept either a browser-style `cookie` header or the four
-individual fields. When a cookie is already configured, supplying only some
-fields (for example a freshly rotated `igneous`) merges into the stored
-credentials; a body with no credential fields and only `site` changes just the
-site preference. On `e-hentai` the cookie is optional: an account without one
-browses public galleries anonymously. `exhentai` still requires
-`ipb_member_id` and `ipb_pass_hash`.
+Cookie settings accept either a browser-style `cookie` header or the three
+individual fields (`ipb_member_id`, `ipb_pass_hash`, `igneous`). When a cookie
+is already configured, supplying only some fields (for example a freshly
+rotated `igneous`) merges into the stored credentials; a body with no
+credential fields and only `site` changes just the site preference. On
+`e-hentai` the cookie is optional: an account without one browses public
+galleries anonymously. `exhentai` still requires `ipb_member_id` and
+`ipb_pass_hash`.
+
+`sk` and `uconfig` are intentionally ignored and never stored or forwarded.
+List pages are pinned to the Extended layout with the session's fixed
+`sl=dm_2` cookie; tag preferences are maintained separately through
+`/api/tag-settings` and its source sync.
 
 Cookie responses contain only a non-secret summary:
 
@@ -290,8 +296,7 @@ Cookie responses contain only a non-secret summary:
   "site": "exhentai",
   "verified_at": "2026-01-01T00:00:00Z",
   "updated_at": "2026-01-01T00:00:00Z",
-  "has_igneous": true,
-  "has_sk": false
+  "has_igneous": true
 }
 ```
 
