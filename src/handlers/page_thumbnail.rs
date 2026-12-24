@@ -271,29 +271,6 @@ pub fn crop_sprite_with_codec(
     )
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn sprite() -> Arc<CachedSprite> {
-        Arc::new(CachedSprite::new(1, 1, vec![0, 0, 0, 0]))
-    }
-
-    #[test]
-    fn cache_is_bounded_by_entries_and_ttl() {
-        let cache = DecodedSpriteCache::new(Duration::from_millis(20), 2);
-        cache.put("a".into(), sprite());
-        cache.put("b".into(), sprite());
-        assert_eq!(cache.len(), 2);
-        cache.put("c".into(), sprite());
-        assert_eq!(cache.len(), 2);
-        assert!(cache.get("a").is_none());
-        assert!(cache.get("b").is_some());
-        std::thread::sleep(Duration::from_millis(30));
-        assert!(cache.get("b").is_none());
-    }
-}
-
 use std::collections::HashMap as StdHashMap;
 use std::sync::LazyLock;
 
@@ -746,5 +723,28 @@ pub async fn handle_cached_page_thumbnail(
                 )))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sprite() -> Arc<CachedSprite> {
+        Arc::new(CachedSprite::new(1, 1, vec![0, 0, 0, 0]))
+    }
+
+    #[test]
+    fn cache_is_bounded_by_entries_and_ttl() {
+        let cache = DecodedSpriteCache::new(Duration::from_millis(20), 2);
+        cache.put("a".into(), sprite());
+        cache.put("b".into(), sprite());
+        assert_eq!(cache.len(), 2);
+        cache.put("c".into(), sprite());
+        assert_eq!(cache.len(), 2);
+        assert!(cache.get("a").is_none());
+        assert!(cache.get("b").is_some());
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(cache.get("b").is_none());
     }
 }
