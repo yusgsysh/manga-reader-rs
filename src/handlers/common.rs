@@ -133,6 +133,8 @@ pub async fn prefetch_gallery(state: SharedState, user_id: Uuid, gallery_id: i64
     let Ok(session) = state.user_cookies.client(user_id).await else {
         return;
     };
+    crate::exhentai::invalidate_fetch_mode(&session, "GDATA");
+    crate::exhentai::invalidate_fetch_mode(&session, "DETAIL");
     let url = gallery_url(&session, gallery_id, &token);
 
     match crate::exhentai::post_gallery_metadata(&session, gallery_id, &token).await {

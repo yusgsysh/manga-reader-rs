@@ -10,7 +10,7 @@ use axum::extract::Query;
 use crate::http::ApiError;
 
 pub const MAX_PAGE_THUMB_DIMENSION: i64 = 4096;
-const DECODED_SPRITE_CACHE_TTL: Duration = Duration::from_secs(30);
+const DECODED_SPRITE_CACHE_TTL: Duration = Duration::from_secs(60);
 const DECODED_SPRITE_CACHE_MAX_ENTRIES: usize = 4;
 
 #[derive(Debug, Clone)]
@@ -747,6 +747,14 @@ mod tests {
 
     fn sprite() -> Arc<CachedSprite> {
         Arc::new(CachedSprite::new(1, 1, vec![0, 0, 0, 0]))
+    }
+
+    #[test]
+    fn default_cache_ttl_and_capacity_match_policy() {
+        let cache = DecodedSpriteCache::default();
+        let inner = cache.inner.lock().expect("cache lock");
+        assert_eq!(inner.ttl, Duration::from_secs(60));
+        assert_eq!(inner.max_entries, 4);
     }
 
     #[test]

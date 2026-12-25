@@ -24,7 +24,7 @@ use super::singleflight::{run as flight_run, FlightMap};
 
 pub const THUMBNAIL_CACHE_CONTROL: &str = "private, max-age=3600";
 pub const LIVE_IMAGE_CACHE_CONTROL: &str = "private, max-age=3600";
-pub const IMMUTABLE_CACHE_CONTROL: &str = "private, max-age=31536000, immutable";
+pub const IMMUTABLE_CACHE_CONTROL: &str = "private, max-age=86400, immutable";
 const MAX_THUMBNAIL_RETRIES: usize = 2;
 const PAGE_FETCH_RETRY_DELAY: Duration = Duration::from_millis(500);
 const PAGE_IMAGE_TIMEOUT: Duration = Duration::from_secs(60);

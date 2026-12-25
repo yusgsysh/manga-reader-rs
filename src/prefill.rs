@@ -54,8 +54,8 @@ const PREFILL_CONSECUTIVE_FAIL_LIMIT: i64 = 10;
 const PREFILL_START_BODY_LIMIT: usize = 4 << 20;
 const PREFILL_JOB_ID_ERR: &str = "invalid job id";
 
-/// Cache-Control stored alongside cached page images (private, immutable, 1y).
-const PAGE_IMAGE_CACHE_CONTROL: &str = "private, max-age=31536000, immutable";
+/// Cache-Control stored alongside cached page images (private, immutable, 24h).
+const PAGE_IMAGE_CACHE_CONTROL: &str = "private, max-age=86400, immutable";
 
 #[derive(Debug, Clone)]
 struct PrefillRow {

@@ -48,8 +48,12 @@ pub const MAX_IMAGE_BYTES: usize = 30 << 20;
 pub const MAX_TORRENT_BYTES: usize = 10 << 20;
 /// Image-page `nl()` fallback retry count.
 pub const MAX_NL_RETRIES: usize = 2;
-/// Short-lived shared fetch window.
-pub const DEFAULT_FETCH_CACHE_TTL: Duration = Duration::from_secs(10);
+/// Shared fetch window for metadata, details, listings, search and image URLs.
+pub const SHORT_FETCH_CACHE_TTL: Duration = Duration::from_secs(60);
+/// Shared fetch window for gallery page documents.
+pub const PAGES_FETCH_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
+/// Torrent responses stay realtime; only deduplicate a short burst.
+pub const TORRENT_FETCH_CACHE_TTL: Duration = Duration::from_secs(10);
 /// Entry-count bound for the short-lived fetch cache.
 pub const FETCH_CACHE_MAX_ENTRIES: usize = 128;
 /// Failed igneous heal cooldown.
@@ -593,6 +597,15 @@ fn fetch_key(session: &UserSession, mode: &str, target: &str) -> String {
     format!("{}|{}|{}", session.client_id(), mode, target)
 }
 
+/// Cache TTL for one upstream fetch mode.
+pub fn fetch_cache_ttl(mode: &str) -> Duration {
+    match mode {
+        "PAGES" => PAGES_FETCH_CACHE_TTL,
+        "TORRENTS" | "TORRENTINFO" => TORRENT_FETCH_CACHE_TTL,
+        _ => SHORT_FETCH_CACHE_TTL,
+    }
+}
+
 fn get_fetch_entry(key: &str) -> Option<CachedValue> {
     let mut cache = lock_unpoison(&FETCH_CACHE);
     let now = Instant::now();
@@ -606,7 +619,7 @@ fn get_fetch_entry(key: &str) -> Option<CachedValue> {
     }
 }
 
-fn set_fetch_entry(key: String, value: CachedValue) {
+fn set_fetch_entry(key: String, value: CachedValue, ttl: Duration) {
     let mut cache = lock_unpoison(&FETCH_CACHE);
     let now = Instant::now();
     cache.retain(|_, entry| now <= entry.expires);
@@ -621,7 +634,7 @@ fn set_fetch_entry(key: String, value: CachedValue) {
         key,
         FetchEntry {
             value,
-            expires: now + DEFAULT_FETCH_CACHE_TTL,
+            expires: now + ttl,
         },
     );
 }
@@ -647,7 +660,11 @@ async fn await_flight(
     }
 }
 
-async fn fetch_once_conditional<T, F, Fut>(key: String, fetch: F) -> Result<T, ExError>
+async fn fetch_once_conditional<T, F, Fut>(
+    key: String,
+    ttl: Duration,
+    fetch: F,
+) -> Result<T, ExError>
 where
     T: Clone + Send + Sync + 'static,
     F: FnOnce() -> Fut + Send + 'static,
@@ -680,7 +697,7 @@ where
             Ok(Ok((value, cacheable))) => {
                 let arc: CachedValue = Arc::new(value);
                 if cacheable {
-                    set_fetch_entry(task_key.clone(), arc.clone());
+                    set_fetch_entry(task_key.clone(), arc.clone(), ttl);
                 }
                 Ok(arc)
             }
@@ -697,14 +714,14 @@ where
     downcast_value::<T>(value)
 }
 
-async fn fetch_once<T, F, Fut>(key: String, fetch: F) -> Result<T, ExError>
+async fn fetch_once<T, F, Fut>(key: String, ttl: Duration, fetch: F) -> Result<T, ExError>
 where
     T: Clone + Send + Sync + 'static,
     F: FnOnce() -> Fut + Send + 'static,
     Fut: Future<Output = Result<T, ExError>> + Send + 'static,
 {
     let future = fetch();
-    fetch_once_conditional(key, move || async move {
+    fetch_once_conditional(key, ttl, move || async move {
         let value = future.await?;
         Ok((value, true))
     })
@@ -721,6 +738,13 @@ fn downcast_value<T: Clone + 'static>(value: CachedValue) -> Result<T, ExError> 
 /// Clears every short-lived cached upstream value.
 pub fn clear_fetch_cache() {
     lock_unpoison(&FETCH_CACHE).clear();
+}
+
+/// Drops cached fetch entries for one session client and mode prefix.
+pub fn invalidate_fetch_mode(session: &UserSession, mode: &str) {
+    let prefix = format!("{}|{}|", session.client_id(), mode);
+    let mut cache = lock_unpoison(&FETCH_CACHE);
+    cache.retain(|key, _| !key.starts_with(&prefix));
 }
 
 /// Drops cache entries and the heal gate belonging to one session identity.
@@ -1167,7 +1191,7 @@ pub async fn fetch_gallery_metadata(
     let key = fetch_key(session, "GDATA", &format!("{gid}:{token}"));
     let session = session.clone();
     let token = token.to_string();
-    fetch_once(key, move || async move {
+    fetch_once(key, fetch_cache_ttl("GDATA"), move || async move {
         post_gallery_metadata_request(&session, gid, &token).await
     })
     .await
@@ -1192,7 +1216,7 @@ pub async fn scrape_gallery_details(
     let key = fetch_key(session, "DETAIL", gallery_url);
     let session = session.clone();
     let gallery_url = gallery_url.to_string();
-    fetch_once(key, move || async move {
+    fetch_once(key, fetch_cache_ttl("DETAIL"), move || async move {
         let call_url = gallery_url.clone();
         let detail = sdk_do(&session, &gallery_url, "gallery detail", move |client| {
             client.get_gallery(&call_url)
@@ -1221,7 +1245,7 @@ pub async fn fetch_gallery_pages(
     let key = fetch_key(session, "PAGES", gallery_url);
     let session = session.clone();
     let gallery_url = gallery_url.to_string();
-    fetch_once(key, move || async move {
+    fetch_once(key, fetch_cache_ttl("PAGES"), move || async move {
         fetch_gallery_pages_uncached(&session, &gallery_url).await
     })
     .await
@@ -1497,7 +1521,7 @@ async fn fetch_list_page(
     let key = fetch_key(session, mode, target);
     let session = session.clone();
     let target_owned = target.to_string();
-    fetch_once(key, move || async move {
+    fetch_once(key, fetch_cache_ttl(mode), move || async move {
         let call_target = target_owned.clone();
         let detailed = sdk_do_detailed(&session, &target_owned, op, move |client| {
             if search {
@@ -1690,7 +1714,7 @@ pub async fn fetch_torrents(
     let key = fetch_key(session, "TORRENTS", gallery_url);
     let session = session.clone();
     let gallery_url = gallery_url.to_string();
-    fetch_once(key, move || async move {
+    fetch_once(key, fetch_cache_ttl("TORRENTS"), move || async move {
         let call_url = gallery_url.clone();
         sdk_do(&session, &gallery_url, "gallery torrents", move |client| {
             client.get_torrents(&call_url)
@@ -1720,7 +1744,7 @@ pub async fn fetch_torrent_info(
     let session = session.clone();
     let gallery_url = gallery_url.to_string();
     let gtid = gtid.to_string();
-    fetch_once(key, move || async move {
+    fetch_once(key, fetch_cache_ttl("TORRENTINFO"), move || async move {
         let call_url = gallery_url.clone();
         let call_gtid = gtid.clone();
         sdk_do(
@@ -2006,7 +2030,7 @@ pub async fn fetch_page_image_url(
     let key = fetch_key(session, "IMAGEURL", page_url);
     let session = session.clone();
     let page_url = page_url.to_string();
-    fetch_once(key, move || async move {
+    fetch_once(key, fetch_cache_ttl("IMAGEURL"), move || async move {
         let call_url = page_url.clone();
         let image = sdk_do(&session, &page_url, "page image", move |client| {
             client.get_image(&call_url)

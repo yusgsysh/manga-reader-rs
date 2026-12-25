@@ -55,23 +55,30 @@ nothing refreshes on a timer. Online endpoints (`/api/gallery/*`) always go
 upstream and never write the cache. Cached endpoints (`/api/gallery-cache/*`)
 return a hit immediately and stream-fill on a miss.
 
-- Concurrent identical upstream page/document requests are coalesced for 10 s
-  (128 entries) in `src/exhentai.rs`. This is deduplication, not a durable cache.
+- Concurrent identical upstream page/document requests are coalesced in
+  `src/exhentai.rs` (128 entries) with per-mode TTLs: 60 s for metadata,
+  details, listings/search and image URLs; 5 min for gallery page documents;
+  10 s for torrents. This is deduplication, not a durable cache. Refresh paths
+  invalidate the affected fetch-cache mode for the calling session first.
 - Cache refresh happens only on an explicit signal: a permanent image/URL
   failure, an expired sprite (404) during a thumbnail request, a changed `.gpc`
   page count, or a sparse page-metadata repair. 5xx is transient and must not
   trigger a refresh.
 - Expired-sprite recovery is bounded to one request: refresh the gallery cache,
-  re-resolve, fall back to a direct scrape when the document dedupe window still
-  serves the old page, merge by index, retry once. Concurrent requests share the
+  re-resolve, fall back to a direct scrape when the refreshed page still cannot
+  resolve the page, merge by index, retry once. Concurrent requests share the
   work by `galleryID:token:index`.
+- Frontend TanStack Query stale times live in `frontend/src/lib/cacheConfig.ts`
+  and match the same tiers: 60 s for online metadata/details/search/listings,
+  5 min for page lists/reader downloads, 30 s for local user data. The durable
+  `gallery_cache` stays no-TTL by contract.
 - Page URLs and thumbnail geometry merge by index (non-empty wins, empty keeps,
   never shrink); a page-count change replaces the whole record.
 - Image bytes are private library content. Image/thumbnail/stream responses emit
   `private` cache headers and never a shared-cache header. Content-addressed
-  MinIO responses are `private, max-age=31536000, immutable`; live proxies are
+  MinIO responses are `private, max-age=86400, immutable`; live proxies are
   `private, max-age=3600`; streams are `no-store`.
-- The decoded-sprite LRU is bounded by TTL (30 s) and entry count (4); the
+- The decoded-sprite LRU is bounded by TTL (60 s) and entry count (4); the
   document dedupe window is bounded by TTL and entry count (128). In-flight
   decodes and upstream image buffers are limited only by request concurrency and
   response body safety caps. Size the container against peak concurrency.

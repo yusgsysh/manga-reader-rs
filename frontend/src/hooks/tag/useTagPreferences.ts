@@ -1,6 +1,7 @@
 import { useMemo } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { Tag } from "../../types/gallery";
+import { TAG_PREFERENCES_STALE_TIME } from "../../lib/cacheConfig";
 import {
   fetchTagSettings,
   saveTagSettings,
@@ -67,7 +68,7 @@ export function useTagPreferences() {
   const query = useQuery({
     queryKey: TAG_SETTINGS_QUERY_KEY,
     queryFn: fetchTagSettings,
-    staleTime: 5 * 60_000,
+    staleTime: TAG_PREFERENCES_STALE_TIME,
   });
 
   const ruleByKey = useMemo(() => {

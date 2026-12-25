@@ -21,12 +21,22 @@ Search / Homepage / Watched / Popular 的上游（ExHentai）使用 `next=<galle
 
 是否还有下一页按端点元信息判断：Search / Bookshelf / Recently Read 使用 `total` / `total_pages`；Homepage / Watched / Popular 按上游每页 25 条的固定页大小判断。
 
-## 上游请求去重（10 秒短共享）
+## 上游请求去重与统一缓存 TTL
 
-多个端点会从同一个上游页面派生不同数据（画廊 HTML 页：详情 / 页列表 / `.gpc` 总数 / 缩略图；种子页：列表 + Information；gdata API：元数据）。服务端在 `src/exhentai.rs` 的文档去重缓存中对「同一 client（Cookie）+ 方法 + URL（+表单）」的上游文档/元数据请求做 **singleflight + 10 秒 TTL 去重**：
+多个端点会从同一个上游页面派生不同数据（画廊 HTML 页：详情 / 页列表 / `.gpc` 总数 / 缩略图；种子页：列表 + Information；gdata API：元数据）。服务端在 `src/exhentai.rs` 的文档去重缓存中对「同一 client（Cookie）+ 方法 + URL（+表单）」的上游文档/元数据请求做 **singleflight + 分级 TTL 去重**（最多 128 条）：
+
+| 数据 / 接口 | 后端 fetch cache | 前端 TanStack staleTime |
+|---|---|---|
+| 画廊元数据 / 详情 / 搜索 / 列表 / 图片页 URL 解析 | 60 秒 | 60 秒 |
+| 画廊页面列表（PAGES） | 5 分钟 | 5 分钟 |
+| Torrents / Torrent 信息 | 10 秒去重（响应仍 `no-store`） | 不缓存 |
+| 书架 / 最近阅读 / 阅读进度 / 预取任务 / 标签偏好 | SQLite，无 TTL | 30 秒 |
+| `gallery_cache` 持久缓存（`/api/gallery-cache/*`） | 无 TTL，事件/刷新信号驱动 | 跟随对应在线查询 |
+| 在线图片接口（`/api/image/*`） | 图片页 URL 60 秒；解码精灵图 LRU 60 秒 / 4 条 | 浏览器 `max-age=3600` |
+| 对象缓存图片接口（`/api/image-cache/*`） | MinIO/S3 read-through | 浏览器 `max-age=86400, immutable` |
 
 - 并发相同请求只发一次，其余等待同一结果；
-- 10 秒内再次请求同一页面直接复用，不再回源；
+- 命中对应 TTL 内直接复用，不再回源；
 - 抓取与任一调用方解绑（独立的超时任务），单个调用方取消不会影响其他等待者；
 - 这是**进程内短共享**，不写 `gallery_cache`/MinIO，也不会跨实例共享。
 
@@ -568,7 +578,7 @@ https://exhentai.org/?f_search=o%3A3d%24&advsearch=1&f_sto=on&f_spf=10&f_spt=200
 
 ### 4.1 Gallery Torrents（实时，不缓存）
 
-上游 `gallerytorrents.php` 的实时抓取，**不读写任何缓存**（不使用 `gallery_cache`/MinIO），所有响应 `Cache-Control: no-store`。列表 / Information / 下载共享同一条上游请求的 10 秒短去重（见「上游请求去重」），因此打开弹窗后点下载不会重复抓取种子页。
+上游 `gallerytorrents.php` 的实时抓取，**不读写任何缓存**（不使用 `gallery_cache`/MinIO），所有响应 `Cache-Control: no-store`。列表 / Information / 下载共享同一条上游请求的 10 秒短去重（见「上游请求去重与统一缓存 TTL」），因此打开弹窗后点下载不会重复抓取种子页。
 
 #### 列表
 
@@ -861,7 +871,7 @@ https://exhentai.org/?f_search=o%3A3d%24&advsearch=1&f_sto=on&f_spf=10&f_spt=200
 **Headers:**
 
 ```
-Cache-Control: private, max-age=31536000, immutable
+Cache-Control: private, max-age=86400, immutable
 ```
 
 **MinIO Cache:**
@@ -906,7 +916,7 @@ Cache-Control: private, max-age=31536000, immutable
 **Headers:**
 
 ```
-Cache-Control: private, max-age=31536000, immutable
+Cache-Control: private, max-age=86400, immutable
 ```
 
 **MinIO Cache:**
@@ -946,12 +956,12 @@ Cache-Control: private, max-age=31536000, immutable
 
 - **直接裁剪**：精灵图 MinIO read-through，Key 为 `sprite/<sha256(url)>`；裁剪结果持久化为 `crop/<sha256(url + x/y/w/h)>`，命中即直出，未命中才基于缓存精灵图裁剪一次并回写。同一精灵图的并发裁剪共享同一次解码，避免重复解码大图占用内存。
 - **按索引**：几何优先取 `gallery_cache` 的 `pages[].thumbnail`；未命中时**订阅共享的 `/pages` 抓取流**（与上文 singleflight 合并同一条 walk），并发 index 请求共用一次上游抓取，walk 完成后自动把完整列表回填 `gallery_cache`。若 15 秒内 walk 尚未推进到该页，则回退为单页直抓（1~2 个文档），避免请求长时间挂起；图片本身仍走 MinIO read-through（sprite + 裁剪产物）。
-- **过期精灵图自愈（按索引）**：命中缓存的几何但 sprite 返回 404（URL 过期）时，整条按索引流程（`galleryID:token:index`）合并执行：① 整份刷新 `gallery_cache`；② 重新解析，若 sprite URL 未变（仍落在 10 秒上游文档短共享窗口内），改用单页直抓绕过短共享取新 URL，并按 index 回填；③ 重试一次。并发请求共享同一次刷新、直抓与图片下载，因此过期后首个请求即返回 200，而非 502。
+- **过期精灵图自愈（按索引）**：命中缓存的几何但 sprite 返回 404（URL 过期）时，整条按索引流程（`galleryID:token:index`）合并执行：① 整份刷新 `gallery_cache`（刷新 walk 会清除该会话的 PAGES fetch cache）；② 重新解析，若 sprite URL 未变，改用单页直抓绕过共享 walk 取新 URL，并按 index 回填；③ 重试一次。并发请求共享同一次刷新、直抓与图片下载，因此过期后首个请求即返回 200，而非 502。
 
 **Headers:**
 
 ```
-Cache-Control: private, max-age=31536000, immutable
+Cache-Control: private, max-age=86400, immutable
 ```
 
 **Error Responses:**

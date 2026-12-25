@@ -199,6 +199,7 @@ async fn acquire_and_start(
     user_id: Uuid,
     gallery_id: i64,
     token: String,
+    fresh: bool,
 ) -> Arc<PagesStream> {
     let key = walk_key(user_id, gallery_id, &token);
     let (stream, leader) = pages_hub().acquire(&key).await;
@@ -214,6 +215,9 @@ async fn acquire_and_start(
                     .client(user_id)
                     .await
                     .map_err(|e| format!("upstream session unavailable: {e}"))?;
+                if fresh {
+                    crate::exhentai::invalidate_fetch_mode(&session, "PAGES");
+                }
                 let url = gallery_url(&session, gallery_id, &token_clone);
                 let stream_emit = stream_clone.clone();
                 let walk = crate::exhentai::walk_gallery_pages(&session, &url, move |batch| {
@@ -308,7 +312,7 @@ async fn scrape_run(
     cache: bool,
     emit: Option<mpsc::UnboundedSender<PageEvent>>,
 ) -> (usize, Option<String>) {
-    let stream = acquire_and_start(state, user_id, gallery_id, token.to_string()).await;
+    let stream = acquire_and_start(state, user_id, gallery_id, token.to_string(), true).await;
     finalize_stream(state, &stream, gallery_id, token, cache, emit).await
 }
 
@@ -442,7 +446,7 @@ pub async fn handle_gallery_pages(
     let token_clone = token.clone();
     let uid = principal.id;
     // Wait for the first batch (or an early failure) before committing status.
-    let stream = acquire_and_start(&state_clone, uid, gallery_id, token_clone.clone()).await;
+    let stream = acquire_and_start(&state_clone, uid, gallery_id, token_clone.clone(), false).await;
     if let Some(err) = stream.wait_for_start().await {
         return Err(ApiError::bad_gateway(format!(
             "fetch gallery pages failed: {err}"
@@ -497,7 +501,7 @@ pub async fn handle_cached_gallery_pages(
     let (tx, rx) = mpsc::unbounded_channel();
     let state_clone = state.clone();
     let token_clone = token.clone();
-    let stream = acquire_and_start(&state_clone, uid, gallery_id, token_clone.clone()).await;
+    let stream = acquire_and_start(&state_clone, uid, gallery_id, token_clone.clone(), false).await;
     if let Some(err) = stream.wait_for_start().await {
         return Err(ApiError::bad_gateway(format!(
             "fetch gallery pages failed: {err}"
@@ -677,7 +681,7 @@ pub async fn resolve_gallery_page_thumb(
         refresh_pages_background(state_clone, user_id, gallery_id, token_owned).await;
     });
 
-    let stream = acquire_and_start(state, user_id, gallery_id, token.to_string()).await;
+    let stream = acquire_and_start(state, user_id, gallery_id, token.to_string(), false).await;
     let mut found_thumb: Option<GalleryPageThumb> = None;
     let mut offset = 0usize;
     let index_usize = if index < 0 {

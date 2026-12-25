@@ -9,6 +9,9 @@ use manga_reader::crypto::{open, seal, user_cookie_key};
 use manga_reader::db::{
     col_bool, col_i64, col_str, col_time, col_uuid, ts_arg, uuid_blob, Arg, Db,
 };
+use manga_reader::exhentai::{
+    fetch_cache_ttl, PAGES_FETCH_CACHE_TTL, SHORT_FETCH_CACHE_TTL, TORRENT_FETCH_CACHE_TTL,
+};
 use manga_reader::handlers::page_thumbnail::{CachedSprite, DecodedSpriteCache};
 use manga_reader::imagecache::{
     cache_key, crop_cache_key, image_cache_key, sprite_cache_key, thumbnail_cache_key,
@@ -81,6 +84,22 @@ fn image_cache_keys_are_url_only() {
     );
     // The key contains no user-identifying input at all.
     assert!(!image_cache_key(url).contains("user"));
+}
+
+#[test]
+fn fetch_cache_ttls_follow_unified_tiers() {
+    assert_eq!(SHORT_FETCH_CACHE_TTL, Duration::from_secs(60));
+    assert_eq!(PAGES_FETCH_CACHE_TTL, Duration::from_secs(5 * 60));
+    assert_eq!(TORRENT_FETCH_CACHE_TTL, Duration::from_secs(10));
+
+    assert_eq!(fetch_cache_ttl("GDATA"), SHORT_FETCH_CACHE_TTL);
+    assert_eq!(fetch_cache_ttl("DETAIL"), SHORT_FETCH_CACHE_TTL);
+    assert_eq!(fetch_cache_ttl("SEARCH"), SHORT_FETCH_CACHE_TTL);
+    assert_eq!(fetch_cache_ttl("LISTING"), SHORT_FETCH_CACHE_TTL);
+    assert_eq!(fetch_cache_ttl("IMAGEURL"), SHORT_FETCH_CACHE_TTL);
+    assert_eq!(fetch_cache_ttl("PAGES"), PAGES_FETCH_CACHE_TTL);
+    assert_eq!(fetch_cache_ttl("TORRENTS"), TORRENT_FETCH_CACHE_TTL);
+    assert_eq!(fetch_cache_ttl("TORRENTINFO"), TORRENT_FETCH_CACHE_TTL);
 }
 
 #[test]
