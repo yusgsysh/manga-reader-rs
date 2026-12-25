@@ -46,7 +46,6 @@ pub const PREFILL_STATUS_FAILED: &str = "failed";
 
 pub const PREFILL_MAX_URIS: usize = 2000;
 pub const PREFILL_MAX_ERRORS: usize = 20;
-pub const PREFILL_CLEANUP_DAYS_DEFAULT: i64 = 30;
 pub const PREFILL_LIST_LIMIT: i64 = 200;
 
 const PREFILL_PAGE_TIMEOUT: Duration = Duration::from_secs(90);
@@ -2088,4 +2087,121 @@ pub fn prefill_routes() -> Router<SharedState> {
         .layer(axum::extract::DefaultBodyLimit::max(
             PREFILL_START_BODY_LIMIT,
         ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn archive_only_progress_counts_success_and_missing() {
+        let path = std::env::temp_dir().join(format!(
+            "manga-prefill-progress-{}.db",
+            uuid::Uuid::new_v4()
+        ));
+        let path_str = path.to_string_lossy().to_string();
+        let db = crate::db::Db::new("sqlite", &path_str)
+            .await
+            .expect("open sqlite");
+        let user_cookies = Arc::new(crate::usercookie::Service::new(db.clone(), "secret"));
+        let manager = PrefillManager::new(db.clone(), Config::default(), None, None, user_cookies);
+        let id = uuid::Uuid::now_v7();
+        {
+            let mut runs = manager
+                .runs
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            runs.insert(
+                id,
+                RunState {
+                    control: Arc::new(RunControl::new()),
+                    done: 0,
+                    cached: 0,
+                    fetched: 0,
+                    failed: 0,
+                    errs: Vec::new(),
+                },
+            );
+        }
+        manager.record_archive_success(id, false);
+        let snap = || manager.snapshot_runs().remove(&id).expect("run");
+        assert_eq!((snap().done, snap().fetched, snap().failed), (0, 0, 0));
+        manager.record_archive_success(id, true);
+        let s = snap();
+        assert_eq!((s.done, s.fetched, s.failed), (1, 1, 0));
+        manager.record_archive_missing(id, true, 0, "https://exhentai.org/s/a/1-1", "boom");
+        let s = snap();
+        assert_eq!((s.done, s.failed, s.fetched), (2, 1, 1));
+        assert_eq!(s.errs.len(), 1);
+        manager.record_archive_missing(id, false, 1, "https://exhentai.org/s/b/1-2", "boom");
+        let s = snap();
+        assert_eq!(
+            (s.done, s.failed),
+            (2, 2),
+            "cache mode already counted page progress"
+        );
+        assert_eq!(s.errs.len(), 2);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn recovering_without_storage_requeues_then_fails_jobs() {
+        let path =
+            std::env::temp_dir().join(format!("manga-prefill-recover-{}.db", uuid::Uuid::new_v4()));
+        let path_str = path.to_string_lossy().to_string();
+        let db = crate::db::Db::new("sqlite", &path_str)
+            .await
+            .expect("open sqlite");
+        let user_cookies = Arc::new(crate::usercookie::Service::new(db.clone(), "secret"));
+        let manager = PrefillManager::new(db.clone(), Config::default(), None, None, user_cookies);
+        let job_id = uuid::Uuid::now_v7();
+        let user_id = uuid::Uuid::now_v7();
+        let now = chrono::Utc::now();
+        db.execute(
+            sql::get("prefill.insert_job"),
+            vec![
+                Arg::Blob(uuid_blob(job_id)),
+                Arg::Blob(uuid_blob(user_id)),
+                Arg::Null,
+                Arg::Text("tok".to_string()),
+                Arg::Text("Recovered".to_string()),
+                json_arg(&serde_json::json!(["https://exhentai.org/s/a/1-1"])),
+                Arg::Text(PREFILL_STATUS_RUNNING.to_string()),
+                Arg::Int(1),
+                Arg::Int(0),
+                ts_arg(now),
+                ts_arg(now),
+            ],
+        )
+        .await
+        .expect("insert job");
+
+        manager.recover_pending().await;
+        let row = db
+            .fetch_one(
+                "SELECT status FROM prefill_job WHERE job_id = ?",
+                vec![Arg::Blob(uuid_blob(job_id))],
+            )
+            .await
+            .expect("status row");
+        assert_eq!(
+            crate::db::col_str(&row, "status"),
+            PREFILL_STATUS_QUEUED,
+            "crashed running jobs are re-queued even without storage"
+        );
+
+        manager.run_job(job_id, user_id).await;
+        let row = db
+            .fetch_one(
+                "SELECT status, COALESCE(CAST(errors AS TEXT), '') AS errors FROM prefill_job WHERE job_id = ?",
+                vec![Arg::Blob(uuid_blob(job_id))],
+            )
+            .await
+            .expect("final row");
+        assert_eq!(crate::db::col_str(&row, "status"), PREFILL_STATUS_FAILED);
+        let errors: serde_json::Value =
+            serde_json::from_str(&crate::db::col_str(&row, "errors")).expect("errors json");
+        assert!(errors.to_string().contains("no storage configured"));
+        let _ = std::fs::remove_file(&path);
+    }
 }

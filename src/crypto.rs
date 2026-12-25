@@ -2,7 +2,6 @@
 //! TOTP/recovery-code storage.
 
 use std::collections::HashSet;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
@@ -236,15 +235,30 @@ pub struct ParsedClaims {
 
 #[derive(Clone)]
 pub struct TokenManager {
-    secret: Vec<u8>,
+    encoding_key: EncodingKey,
+    decoding_key: DecodingKey,
+    validation: Validation,
     issuer: String,
     ttl_secs: i64,
 }
 
 impl TokenManager {
     pub fn new(secret: &str, issuer: &str, ttl: std::time::Duration) -> Self {
+        let mut validation = Validation::new(JwtAlgorithm::HS256);
+        validation.leeway = 0;
+        validation.validate_exp = true;
+        validation.validate_nbf = true;
+        validation.validate_aud = false;
+        let mut required = HashSet::new();
+        for claim in ["exp", "iss", "sub", "iat"] {
+            required.insert(claim.to_string());
+        }
+        validation.required_spec_claims = required;
+        validation.set_issuer(&[issuer]);
         TokenManager {
-            secret: secret.as_bytes().to_vec(),
+            encoding_key: EncodingKey::from_secret(secret.as_bytes()),
+            decoding_key: DecodingKey::from_secret(secret.as_bytes()),
+            validation,
             issuer: issuer.to_string(),
             ttl_secs: ttl.as_secs() as i64,
         }
@@ -274,7 +288,7 @@ impl TokenManager {
         let token = encode(
             &Header::new(JwtAlgorithm::HS256),
             &claims,
-            &EncodingKey::from_secret(&self.secret),
+            &self.encoding_key,
         )
         .map_err(|e| format!("sign token: {e}"))?;
         Ok((token, expires))
@@ -284,20 +298,7 @@ impl TokenManager {
         if raw.is_empty() {
             return None;
         }
-        let mut validation = Validation::new(JwtAlgorithm::HS256);
-        validation.leeway = 0;
-        validation.validate_exp = true;
-        validation.validate_nbf = true;
-        validation.validate_aud = false;
-        let mut required = HashSet::new();
-        required.insert("exp".to_string());
-        required.insert("iss".to_string());
-        required.insert("sub".to_string());
-        required.insert("iat".to_string());
-        validation.required_spec_claims = required;
-        validation.set_issuer(&[self.issuer.as_str()]);
-        let data =
-            decode::<JwtClaims>(raw, &DecodingKey::from_secret(&self.secret), &validation).ok()?;
+        let data = decode::<JwtClaims>(raw, &self.decoding_key, &self.validation).ok()?;
         let claims = data.claims;
         if claims.sub.is_empty() || claims.username.is_empty() {
             return None;
@@ -403,13 +404,6 @@ pub fn generate_sync_key() -> (String, String, String) {
     let hash = token_hash(&plaintext);
     let prefix = plaintext.chars().take(12).collect::<String>();
     (plaintext, hash, prefix)
-}
-
-pub fn unix_secs_now() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
 }
 
 pub fn new_refresh_token() -> String {

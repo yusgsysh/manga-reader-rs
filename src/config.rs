@@ -103,7 +103,7 @@ impl StorageConfig {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CookieConfig {
     pub ipb_member_id: String,
     pub ipb_pass_hash: String,
@@ -550,18 +550,25 @@ impl Config {
 }
 
 pub fn normalize_cookie_value(value: &str) -> String {
-    let mut v = value.trim().to_string();
-    let bytes = v.as_bytes();
-    if bytes.len() >= 2
-        && ((bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"')
-            || (bytes[0] == b'\'' && bytes[bytes.len() - 1] == b'\''))
-    {
-        v = v[1..v.len() - 1].trim().to_string();
+    let mut v = value.trim();
+    loop {
+        let before = v;
+        v = v.trim();
+        while let Some(stripped) = v.strip_suffix(';').or_else(|| v.strip_suffix(',')) {
+            v = stripped.trim_end();
+        }
+        let bytes = v.as_bytes();
+        if bytes.len() >= 2
+            && ((bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"')
+                || (bytes[0] == b'\'' && bytes[bytes.len() - 1] == b'\''))
+        {
+            v = v[1..v.len() - 1].trim();
+        }
+        if v == before {
+            break;
+        }
     }
-    while v.ends_with(';') || v.ends_with(',') {
-        v.pop();
-    }
-    v.trim().to_string()
+    v.to_string()
 }
 
 /// Parses browser cookie fields accepted by the application. User-supplied

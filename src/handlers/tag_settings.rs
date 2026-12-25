@@ -15,9 +15,13 @@ use crate::http::{json_ok, parse_json_body, ApiError, ApiResult};
 use crate::models::{TagPreference, TagSettingsResponse};
 use crate::sql;
 
-const MAX_TAG_SETTINGS: usize = 10_000;
+/// ExHentai's My Tags page caps tag settings at 100 entries.
+const MAX_TAG_SETTINGS: usize = 100;
 const MIN_WEIGHT: i64 = -999;
 const MAX_WEIGHT: i64 = 999;
+/// Rows per multi-row INSERT: keeps bound parameters well below SQLite's
+/// historical 999-variable limit (6 parameters per row).
+const TAG_INSERT_BATCH: usize = 100;
 
 #[derive(Debug, Deserialize)]
 struct PutEntry {
@@ -35,14 +39,7 @@ struct PutBody {
     tags: Vec<PutEntry>,
 }
 
-#[derive(Debug, Default)]
-struct NormalizedRule {
-    tag: String,
-    action: String,
-    weight: i64,
-}
-
-fn normalize_rule(entry: PutEntry) -> Result<NormalizedRule, String> {
+fn normalize_rule(entry: PutEntry) -> Result<TagPreference, String> {
     let tag = entry.tag.trim().to_ascii_lowercase();
     let action = entry.action.trim().to_string();
     if tag.is_empty() {
@@ -62,7 +59,7 @@ fn normalize_rule(entry: PutEntry) -> Result<NormalizedRule, String> {
             "weight {weight} out of range [{MIN_WEIGHT}, {MAX_WEIGHT}] for tag {tag:?}"
         ));
     }
-    Ok(NormalizedRule {
+    Ok(TagPreference {
         tag,
         action,
         weight,
@@ -75,6 +72,41 @@ fn row_to_rule(row: &AnyRow) -> TagPreference {
         action: col_str(row, "action"),
         weight: col_i64(row, "weight"),
     }
+}
+
+async fn insert_tag_rows(
+    tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+    db: &crate::db::Db,
+    statement: &str,
+    user_id: Uuid,
+    rules: &[TagPreference],
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<(), String> {
+    if rules.is_empty() {
+        return Ok(());
+    }
+    let values_template = sql::get("tag_settings.insert_values");
+    for chunk in rules.chunks(TAG_INSERT_BATCH) {
+        let values = vec![values_template; chunk.len()].join(", ");
+        let raw = sql::render(statement, &[("values", &values)]);
+        let sql = db.sql(&raw);
+        let mut args = Vec::with_capacity(chunk.len() * 6);
+        for rule in chunk {
+            args.push(Arg::Blob(uuid_blob(user_id)));
+            args.push(Arg::Text(rule.tag.clone()));
+            args.push(Arg::Text(rule.action.clone()));
+            args.push(Arg::Int(rule.weight));
+            args.push(ts_arg(now));
+            args.push(ts_arg(now));
+        }
+        if let Err(e) = crate::db::bind_args(sqlx::query(&sql), args)
+            .execute(&mut **tx)
+            .await
+        {
+            return Err(format!("{statement}: {e}"));
+        }
+    }
+    Ok(())
 }
 
 pub async fn load_tag_rules(
@@ -112,7 +144,7 @@ pub async fn put_tag_settings(
             "too many tags (max {MAX_TAG_SETTINGS})"
         )));
     }
-    let mut normalized: Vec<NormalizedRule> = Vec::with_capacity(body.tags.len());
+    let mut normalized: Vec<TagPreference> = Vec::with_capacity(body.tags.len());
     let mut index_by_tag: HashMap<String, usize> = HashMap::with_capacity(body.tags.len());
     for entry in body.tags {
         let rule = normalize_rule(entry).map_err(ApiError::bad_request)?;
@@ -142,38 +174,25 @@ pub async fn put_tag_settings(
         )));
     }
     let now = chrono::Utc::now();
-    let ins_sql = state.db.sql(sql::get("tag_settings.insert_rule"));
-    for rule in &normalized {
-        let args = vec![
-            Arg::Blob(uuid_blob(uid)),
-            Arg::Text(rule.tag.clone()),
-            Arg::Text(rule.action.clone()),
-            Arg::Int(rule.weight),
-            ts_arg(now),
-            ts_arg(now),
-        ];
-        if let Err(e) = crate::db::bind_args(sqlx::query(&ins_sql), args)
-            .execute(&mut *tx)
-            .await
-        {
-            let _ = tx.rollback().await;
-            return Err(ApiError::internal(format!("save tag settings failed: {e}")));
-        }
+    if let Err(e) = insert_tag_rows(
+        &mut tx,
+        &state.db,
+        "tag_settings.insert_rules",
+        uid,
+        &normalized,
+        now,
+    )
+    .await
+    {
+        let _ = tx.rollback().await;
+        return Err(ApiError::internal(format!("save tag settings failed: {e}")));
     }
     if let Err(e) = tx.commit().await {
         return Err(ApiError::internal(format!(
             "commit tag settings failed: {e}"
         )));
     }
-    let tags = normalized
-        .into_iter()
-        .map(|r| TagPreference {
-            tag: r.tag,
-            action: r.action,
-            weight: r.weight,
-        })
-        .collect();
-    Ok(json_ok(&TagSettingsResponse { tags }))
+    Ok(json_ok(&TagSettingsResponse { tags: normalized }))
 }
 
 fn tags_from_snapshot(snapshot: &crate::exhentai::MyTagsSnapshot) -> Vec<RemoteTag> {
@@ -231,7 +250,7 @@ async fn apply_tag_sync_state(
         .map_err(|e| format!("start transaction: {e}"))?;
     let now = chrono::Utc::now();
     let del_pref_sql = db.sql(sql::get("tag_settings.delete_rule"));
-    let ins_pref_sql = db.sql(sql::get("tag_settings.insert_rule"));
+    let mut pulled_rows: Vec<TagPreference> = Vec::new();
     for op in pulls {
         if let Some(existing) = &op.existing {
             if let Err(e) = crate::db::bind_args(
@@ -249,22 +268,21 @@ async fn apply_tag_sync_state(
             }
         }
         if let Some(remote) = &op.remote {
-            let args = vec![
-                Arg::Blob(uuid_blob(user_id)),
-                Arg::Text(remote.tag.clone()),
-                Arg::Text(remote.action.clone()),
-                Arg::Int(remote.weight),
-                ts_arg(now),
-                ts_arg(now),
-            ];
-            if let Err(e) = crate::db::bind_args(sqlx::query(&ins_pref_sql), args)
-                .execute(&mut *tx)
-                .await
-            {
-                let _ = tx.rollback().await;
-                return Err(format!("import pulled tags: {e}"));
-            }
+            pulled_rows.push(remote.clone());
         }
+    }
+    if let Err(e) = insert_tag_rows(
+        &mut tx,
+        db,
+        "tag_settings.insert_rules",
+        user_id,
+        &pulled_rows,
+        now,
+    )
+    .await
+    {
+        let _ = tx.rollback().await;
+        return Err(format!("import pulled tags: {e}"));
     }
     let del_base_sql = db.sql(sql::get("tag_settings.delete_baseline"));
     if let Err(e) = crate::db::bind_args(
@@ -279,24 +297,28 @@ async fn apply_tag_sync_state(
     }
     let mut keys: Vec<&String> = final_rules.keys().collect();
     keys.sort();
-    let ins_base_sql = db.sql(sql::get("tag_settings.insert_baseline"));
-    for key in keys {
-        let rule = &final_rules[key];
-        let args = vec![
-            Arg::Blob(uuid_blob(user_id)),
-            Arg::Text(key.clone()),
-            Arg::Text(rule.action.clone()),
-            Arg::Int(rule.weight),
-            ts_arg(now),
-            ts_arg(now),
-        ];
-        if let Err(e) = crate::db::bind_args(sqlx::query(&ins_base_sql), args)
-            .execute(&mut *tx)
-            .await
-        {
-            let _ = tx.rollback().await;
-            return Err(format!("save tag sync baseline: {e}"));
-        }
+    let baseline_rows: Vec<TagPreference> = keys
+        .iter()
+        .filter_map(|key| {
+            final_rules.get(key.as_str()).map(|rule| TagPreference {
+                tag: (**key).clone(),
+                action: rule.action.clone(),
+                weight: rule.weight,
+            })
+        })
+        .collect();
+    if let Err(e) = insert_tag_rows(
+        &mut tx,
+        db,
+        "tag_settings.insert_baselines",
+        user_id,
+        &baseline_rows,
+        now,
+    )
+    .await
+    {
+        let _ = tx.rollback().await;
+        return Err(format!("save tag sync baseline: {e}"));
     }
     tx.commit()
         .await
@@ -533,8 +555,6 @@ pub(crate) struct TagSyncDelete {
 
 #[derive(Debug, Clone)]
 pub(crate) struct TagPullOp {
-    #[allow(dead_code)]
-    pub key: String,
     pub existing: Option<TagPreference>,
     pub remote: Option<TagPreference>,
 }
@@ -562,7 +582,6 @@ impl TagSyncPlan {
         if !has_remote {
             if has_local {
                 self.pulls.push(TagPullOp {
-                    key: key.to_string(),
                     existing: Some(local.clone()),
                     remote: None,
                 });
@@ -573,7 +592,6 @@ impl TagSyncPlan {
         let pulled = canonical_rule(key, &remote.to_rule());
         let existing = if has_local { Some(local.clone()) } else { None };
         self.pulls.push(TagPullOp {
-            key: key.to_string(),
             existing,
             remote: Some(pulled.clone()),
         });
@@ -734,4 +752,239 @@ pub(crate) fn merge_tag_state(
         }
     }
     plan
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn new(seed: u64) -> Self {
+            Self(seed ^ 0x9e37_79b9_7f4a_7c15 | 1)
+        }
+
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            self.0 = x;
+            x.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+
+        fn bool(&mut self) -> bool {
+            self.next() & 1 == 0
+        }
+    }
+
+    fn random_rule(rng: &mut Rng, tag: &str) -> TagPreference {
+        TagPreference {
+            tag: tag.to_string(),
+            action: if rng.bool() { "like" } else { "dislike" }.to_string(),
+            weight: rng.below(1999) as i64 - 999,
+        }
+    }
+
+    fn remote_from(rule: &TagPreference, tag_id: i64) -> RemoteTag {
+        RemoteTag {
+            tag_id,
+            tag: rule.tag.clone(),
+            watch: rule.action == "like",
+            hide: rule.action == "dislike",
+            color: String::new(),
+            weight: rule.weight,
+        }
+    }
+
+    #[test]
+    fn tag_settings_limit_matches_exhentai_my_tags_cap() {
+        assert_eq!(MAX_TAG_SETTINGS, 100);
+    }
+
+    #[test]
+    fn remote_rule_roundtrip_and_weight_clamp() {
+        let mut rng = Rng::new(0x7a91_0001);
+        for _ in 0..200 {
+            let tag = format!("tag{}", rng.below(100));
+            let rule = random_rule(&mut rng, &tag);
+            let remote = rule_to_remote(&rule);
+            assert_eq!(remote.to_rule(), rule);
+            let mut wild = remote.clone();
+            wild.weight = rng.below(3000) as i64 - 1500;
+            let canonical = wild.to_rule();
+            assert!((MIN_WEIGHT..=MAX_WEIGHT).contains(&canonical.weight));
+            assert_eq!(canonical.action, if wild.hide { "dislike" } else { "like" });
+            let mut neg = remote;
+            neg.hide = false;
+            neg.watch = false;
+            neg.weight = -5;
+            assert_eq!(neg.to_rule().action, "dislike");
+            neg.weight = 5;
+            assert_eq!(neg.to_rule().action, "like");
+            assert_eq!(sync_key(" Female:Yuri "), "female:yuri");
+        }
+        assert_eq!(
+            RemoteTag {
+                tag_id: 1,
+                tag: " Male:Glasses ".into(),
+                watch: false,
+                hide: true,
+                color: String::new(),
+                weight: 5000,
+            }
+            .to_rule(),
+            TagPreference {
+                tag: "male:glasses".into(),
+                action: "dislike".into(),
+                weight: MAX_WEIGHT,
+            }
+        );
+    }
+
+    #[test]
+    fn merge_tag_state_plans_exactly_one_action_per_key() {
+        let mut rng = Rng::new(0x7a91_0002);
+        let tags = ["a", "b", "c", "d"];
+        for _ in 0..300 {
+            let mut local = Vec::new();
+            let mut baseline = Vec::new();
+            let mut remote = Vec::new();
+            for (i, tag) in tags.iter().enumerate() {
+                if rng.bool() {
+                    local.push(random_rule(&mut rng, tag));
+                }
+                if rng.bool() {
+                    baseline.push(random_rule(&mut rng, tag));
+                }
+                if rng.bool() {
+                    remote.push(remote_from(&random_rule(&mut rng, tag), i as i64 + 1));
+                }
+            }
+            let plan = merge_tag_state(&local, &baseline, &remote, "");
+            let mut action_keys: HashMap<String, &'static str> = HashMap::new();
+            for rule in &plan.adds {
+                assert_eq!(
+                    action_keys.insert(sync_key(&rule.tag), "add"),
+                    None,
+                    "duplicate add"
+                );
+                assert!(rule.tag.chars().all(|c| c.is_ascii_lowercase()));
+            }
+            for up in &plan.updates {
+                assert_eq!(
+                    action_keys.insert(sync_key(&up.rule.tag), "update"),
+                    None,
+                    "duplicate update"
+                );
+            }
+            for del in &plan.deletes {
+                assert_eq!(
+                    action_keys.insert(sync_key(&del.remote.tag), "delete"),
+                    None,
+                    "duplicate delete"
+                );
+            }
+            for pull in &plan.pulls {
+                let key = sync_key(
+                    pull.remote
+                        .as_ref()
+                        .map_or(pull.existing.as_ref().map_or("", |r| r.tag.as_str()), |r| {
+                            r.tag.as_str()
+                        }),
+                );
+                assert!(!key.is_empty());
+                if let Some(existing) = &pull.existing {
+                    assert_eq!(key, sync_key(&existing.tag));
+                }
+                if let Some(remote) = &pull.remote {
+                    assert_eq!(key, sync_key(&remote.tag));
+                }
+                assert_eq!(action_keys.insert(key, "pull"), None, "duplicate pull");
+            }
+            let mut conflict_keys = HashMap::new();
+            for conflict in &plan.conflicts {
+                assert_eq!(
+                    conflict_keys.insert(conflict.tag.clone(), true),
+                    None,
+                    "duplicate conflict"
+                );
+                assert!(!action_keys.contains_key(&conflict.tag));
+                assert!(
+                    !plan.baseline_after.contains_key(&conflict.tag),
+                    "unresolved conflicts must not advance the baseline"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn merge_tag_state_resolutions_remove_conflicts() {
+        let mut rng = Rng::new(0x7a91_0003);
+        let tags = ["x", "y", "z"];
+        for resolution in ["remote", "local"] {
+            for _ in 0..200 {
+                let mut local = Vec::new();
+                let mut baseline = Vec::new();
+                let mut remote = Vec::new();
+                for tag in tags {
+                    if rng.bool() {
+                        local.push(random_rule(&mut rng, tag));
+                    }
+                    if rng.bool() {
+                        let rule = random_rule(&mut rng, tag);
+                        baseline.push(rule.clone());
+                        if rng.bool() {
+                            remote.push(remote_from(&rule, 1));
+                        } else if rng.bool() {
+                            remote.push(remote_from(&random_rule(&mut rng, tag), 1));
+                        }
+                    }
+                }
+                let plan = merge_tag_state(&local, &baseline, &remote, resolution);
+                assert!(plan.conflicts.is_empty(), "resolution {resolution}");
+                // Pull ops always carry the exact remote rule, and local resolution
+                // consents to deleting remote-only entries when local removed a tag.
+                for pull in &plan.pulls {
+                    if let Some(rule) = &pull.remote {
+                        assert!((MIN_WEIGHT..=MAX_WEIGHT).contains(&rule.weight));
+                        assert!(rule.action == "like" || rule.action == "dislike");
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn batch_insert_handles_multiple_chunks() {
+        let path = std::env::temp_dir().join(format!("manga-tag-batch-{}.db", Uuid::new_v4()));
+        let path_str = path.to_string_lossy().to_string();
+        let db = crate::db::Db::new("sqlite", &path_str)
+            .await
+            .expect("open sqlite");
+        let uid = Uuid::now_v7();
+        let now = chrono::Utc::now();
+        let rules: Vec<TagPreference> = (0..250)
+            .map(|i| TagPreference {
+                tag: format!("tag-{i:03}"),
+                action: if i % 2 == 0 { "like" } else { "dislike" }.to_string(),
+                weight: (i as i64) - 100,
+            })
+            .collect();
+        let mut tx = db.begin().await.expect("begin");
+        insert_tag_rows(&mut tx, &db, "tag_settings.insert_rules", uid, &rules, now)
+            .await
+            .expect("batch insert");
+        tx.commit().await.expect("commit");
+        let loaded = load_tag_rules(&db, uid).await.expect("load");
+        let mut expected = rules.clone();
+        expected.sort_by(|a, b| a.tag.cmp(&b.tag));
+        assert_eq!(loaded, expected);
+        let _ = std::fs::remove_file(&path);
+    }
 }

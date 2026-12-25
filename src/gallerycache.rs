@@ -457,3 +457,104 @@ pub async fn delete(db: &Db, gallery_id: i64, token: &str) -> Result<(), String>
     .map(|_| ())
     .map_err(|e| format!("delete gallery cache: {e}"))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn thumbs(specs: &[&str]) -> Vec<GalleryPageThumb> {
+        specs
+            .iter()
+            .map(|spec| {
+                if spec.is_empty() {
+                    GalleryPageThumb::default()
+                } else {
+                    GalleryPageThumb {
+                        sprite_url: (*spec).to_string(),
+                        x: 1,
+                        y: 2,
+                        width: 3,
+                        height: 4,
+                    }
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn merge_thumbs_only_grows_and_only_non_empty_wins() {
+        let stored = thumbs(&["a", "", "c"]);
+        let incoming = thumbs(&["", "b", "", "d", "e"]);
+        let merged = merge_thumbs(&stored, &incoming, 4);
+        assert_eq!(merged.len(), 4);
+        assert_eq!(merged[0], stored[0], "empty incoming keeps stored");
+        assert_eq!(merged[1], incoming[1], "non-empty incoming wins");
+        assert_eq!(
+            merged[2], stored[2],
+            "empty incoming keeps stored beyond input"
+        );
+        assert_eq!(merged[3], incoming[3], "fill up to limit");
+
+        let short = thumbs(&["x"]);
+        let merged = merge_thumbs(&stored, &short, 10);
+        assert_eq!(merged.len(), 3, "never shrinks below stored length");
+        assert_eq!(merged[0].sprite_url, "x");
+        assert_eq!(merged[1].sprite_url, "");
+        assert_eq!(merged[2].sprite_url, "c");
+
+        let capped = merge_thumbs(&thumbs(&[]), &incoming, 2);
+        assert_eq!(capped.len(), 2, "limit caps growth");
+        assert_eq!(capped[0].sprite_url, "");
+        assert_eq!(capped[1].sprite_url, "b");
+    }
+
+    #[test]
+    fn merged_snapshot_never_blanks_present_fields() {
+        let existing = GalleryCacheRow {
+            title: "t".into(),
+            title_jpn: "tj".into(),
+            category: "manga".into(),
+            thumbnail: "thumb".into(),
+            page_count: 12,
+            rating: 4.0,
+            rating_count: 9,
+            uploader: "up".into(),
+            posted: "1700000000".into(),
+            posted_at: Some(chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap()),
+            language: "english".into(),
+            translated: true,
+            file_size: "1 MiB".into(),
+            favorited: 3,
+            expunged: true,
+            tags: vec![Tag {
+                namespace: "female".into(),
+                name: "yuri".into(),
+            }],
+            ..GalleryCacheRow::default()
+        };
+        let empty = GallerySnapshot::default();
+        assert_eq!(merged_snapshot(&existing, &empty), existing);
+
+        let update = GallerySnapshot {
+            title: "new".into(),
+            page_count: 20,
+            translated: false,
+            expunged: false,
+            rating: 0.0,
+            tags: vec![Tag {
+                namespace: "male".into(),
+                name: "glasses".into(),
+            }],
+            ..GallerySnapshot::default()
+        };
+        let merged = merged_snapshot(&existing, &update);
+        assert_eq!(merged.title, "new");
+        assert_eq!(merged.title_jpn, "tj");
+        assert_eq!(merged.page_count, 20);
+        assert_eq!(merged.rating, 4.0, "zero rating keeps stored value");
+        assert!(merged.translated, "false does not clear true");
+        assert!(merged.expunged, "false does not clear true");
+        assert_eq!(merged.tags.len(), 1);
+        assert_eq!(merged.tags[0].namespace, "male");
+    }
+}

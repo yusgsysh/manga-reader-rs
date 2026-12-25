@@ -32,9 +32,6 @@ pub enum BackendMode {
     Pure,
 }
 
-/// Alias matching the Go type name.
-pub type Mode = BackendMode;
-
 impl BackendMode {
     pub fn as_str(self) -> &'static str {
         match self {

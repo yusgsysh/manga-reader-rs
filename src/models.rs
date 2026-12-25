@@ -20,10 +20,6 @@ pub fn map_category(raw: &str) -> String {
     .to_string()
 }
 
-pub fn map_category_value(raw: &str) -> String {
-    map_category(raw)
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 pub struct Tag {
     pub namespace: String,
@@ -77,12 +73,6 @@ impl From<&e_hentai_parser::GalleryPageThumb> for GalleryPageThumb {
             height: t.height,
         }
     }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
-pub struct GalleryPageRef {
-    pub page_url: String,
-    pub index: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
@@ -247,7 +237,7 @@ pub struct GallerySnapshot {
     pub tags: Vec<Tag>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct GalleryCacheRow {
     pub gallery_id: i64,
     pub token: String,
@@ -303,15 +293,6 @@ pub struct BookshelfItem {
     pub updated_at: Option<DateTime<Utc>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reading: Option<ReadingProgress>,
-}
-
-#[derive(Debug, Clone, Serialize, Default)]
-pub struct Paginated<T> {
-    pub page: i64,
-    pub page_size: usize,
-    pub total: i64,
-    pub total_pages: i64,
-    pub results: Vec<T>,
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -414,14 +395,6 @@ pub struct AdminUserJson {
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
-pub struct AdminUserCreateRequest {
-    pub username: String,
-    pub password: String,
-    pub role: Option<String>,
-    pub status: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize, Default)]
 pub struct AdminUserUpdateRequest {
     pub username: Option<String>,
     pub password: Option<String>,
@@ -463,17 +436,6 @@ pub struct PrefillProgressJson {
     pub done: i64,
     pub cached: i64,
     pub fetched: i64,
-}
-
-#[derive(Debug, Clone, Serialize, Default)]
-pub struct SyncKeyJson {
-    pub id: String,
-    pub name: String,
-    pub key_prefix: String,
-    pub status: String,
-    pub expires_at: Option<DateTime<Utc>>,
-    pub last_used_at: Option<DateTime<Utc>>,
-    pub created_at: Option<DateTime<Utc>>,
 }
 
 /// Official ExHentai gdata metadata row.
@@ -519,37 +481,6 @@ pub struct GalleryMetadata {
     pub first_key: String,
     #[serde(default)]
     pub error: String,
-}
-
-impl GalleryMetadata {
-    pub fn to_gallery(&self) -> Gallery {
-        let rating = self.rating.parse::<f64>().unwrap_or(0.0);
-        let page_count = self.filecount.parse::<i64>().unwrap_or(0);
-        let posted_at = if self.posted.is_empty() {
-            None
-        } else {
-            self.posted
-                .parse::<i64>()
-                .ok()
-                .and_then(|ts| chrono::DateTime::<Utc>::from_timestamp(ts, 0))
-        };
-        Gallery {
-            id: self.gid,
-            token: self.token.clone(),
-            title: self.title.clone(),
-            title_jpn: self.title_jpn.clone(),
-            category: map_category(&self.category),
-            thumbnail: self.thumb.clone(),
-            page_count,
-            rating,
-            rating_count: 0,
-            uploader: self.uploader.clone(),
-            posted_at,
-            tags: parse_tags(&self.tags),
-            file_size: String::new(),
-            expunged: self.expunged,
-        }
-    }
 }
 
 pub fn snapshot_from_gallery(g: &Gallery) -> GallerySnapshot {

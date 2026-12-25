@@ -97,33 +97,42 @@ pub fn crop_and_trim(
     let rect_w = w as usize;
     let rect_h = h as usize;
 
-    // Find the visible extent within the requested rectangle before copying
-    // any pixels, so the cell below is the only allocation.
+    // Find the visible extent row by row within the requested rectangle
+    // before copying any pixels, so the cell below is the only allocation.
     let mut min_x = x0 + rect_w;
     let mut min_y = y0 + rect_h;
     let mut max_x = x0;
     let mut max_y = y0;
+    let mut any_visible = false;
     for py in y0..(y0 + rect_h) {
-        let row_base = py * src_w * 4;
-        for px in x0..(x0 + rect_w) {
-            if sprite_rgba[row_base + px * 4 + 3] >= ALPHA_THRESHOLD {
-                if px < min_x {
-                    min_x = px;
+        let row_start = (py * src_w + x0) * 4;
+        let row = &sprite_rgba[row_start..row_start + rect_w * 4];
+        let mut row_min = rect_w;
+        let mut row_max = 0usize;
+        for (offset, pixel) in row.chunks_exact(4).enumerate() {
+            if pixel[3] >= ALPHA_THRESHOLD {
+                if offset < row_min {
+                    row_min = offset;
                 }
-                if px + 1 > max_x {
-                    max_x = px + 1;
-                }
-                if py < min_y {
-                    min_y = py;
-                }
-                if py + 1 > max_y {
-                    max_y = py + 1;
-                }
+                row_max = offset + 1;
             }
+        }
+        if row_min < row_max {
+            any_visible = true;
+            if x0 + row_min < min_x {
+                min_x = x0 + row_min;
+            }
+            if x0 + row_max > max_x {
+                max_x = x0 + row_max;
+            }
+            if py < min_y {
+                min_y = py;
+            }
+            max_y = py + 1;
         }
     }
 
-    let (visible_x, visible_y, visible_w, visible_h) = if min_x >= max_x || min_y >= max_y {
+    let (visible_x, visible_y, visible_w, visible_h) = if !any_visible {
         (x0, y0, rect_w, rect_h)
     } else {
         (min_x, min_y, max_x - min_x, max_y - min_y)

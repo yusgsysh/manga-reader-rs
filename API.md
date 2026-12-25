@@ -1756,7 +1756,7 @@ sum(rate(image_cache_requests_total[5m]))
 
 **Response (200):** 与 GET 相同结构，返回归一化、去重并按 `tag` 升序排列后的最终列表。
 
-**Error Responses:** `400`（非法 JSON、`tag` 为空、`action` 非 `like`/`dislike`、`weight` 超出 ±999、超过 10000 条）、`500` 数据库错误。校验失败时不写入任何数据。
+**Error Responses:** `400`（非法 JSON、`tag` 为空、`action` 非 `like`/`dislike`、`weight` 超出 ±999、超过 100 条）、`500` 数据库错误。校验失败时不写入任何数据。
 
 #### POST `/api/tag-settings/sync`
 

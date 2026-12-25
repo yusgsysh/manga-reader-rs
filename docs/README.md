@@ -2,6 +2,8 @@
 
 - [Architecture and invariants](architecture.md): monolith decision, data
   isolation, cache semantics, sync model, performance guardrails.
+- [Invariants audit](invariants.md): counterexamples fixed, invariant proofs
+  and property-test coverage, performance and slimming notes.
 - [Deployment](deployment.md): TLS, credentials, admin bootstrap, passkeys/TOTP,
   health/metrics, sad-panda troubleshooting.
 - [HTTP API](../API.md): routes, payloads, validation.

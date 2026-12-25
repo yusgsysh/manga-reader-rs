@@ -16,12 +16,6 @@ UPDATE user_setting SET cookie_ciphertext = ?, cookie_status = ?, cookie_verifie
 -- name: user_setting.set_status
 UPDATE user_setting SET cookie_status = ?, cookie_verified_at = CAST(? AS TIMESTAMPTZ), updated_at = CAST(? AS TIMESTAMPTZ) WHERE user_id = ?
 
--- name: user_setting.insert_preferences
-INSERT INTO user_setting (user_id, cookie_ciphertext, cookie_status, cookie_verified_at, site, preferences, created_at, updated_at) VALUES (?, '', ?, NULL, ?, CAST(? AS JSONB), CAST(? AS TIMESTAMPTZ), CAST(? AS TIMESTAMPTZ))
-
--- name: user_setting.update_preferences
-UPDATE user_setting SET preferences = CAST(? AS JSONB), updated_at = CAST(? AS TIMESTAMPTZ) WHERE user_id = ?
-
 -- name: user_setting.insert_site
 INSERT INTO user_setting (user_id, cookie_ciphertext, cookie_status, cookie_verified_at, site, preferences, created_at, updated_at) VALUES (?, '', ?, NULL, ?, NULL, CAST(? AS TIMESTAMPTZ), CAST(? AS TIMESTAMPTZ))
 

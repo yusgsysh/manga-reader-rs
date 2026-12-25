@@ -14,11 +14,10 @@ use chrono::{DateTime, Utc};
 use reqwest::header::HeaderMap;
 use reqwest::Method;
 use serde::Serialize;
-use tokio::sync::Mutex as AsyncMutex;
 use url::Url;
 use uuid::Uuid;
 
-use crate::config::{parse_cookie_string, CookieConfig};
+use crate::config::{normalize_cookie_value, parse_cookie_string, CookieConfig};
 use crate::crypto;
 use crate::db::{self, col_blob, col_str, ts_arg, Arg, Db};
 use crate::sql;
@@ -296,20 +295,6 @@ impl CookieJarState {
     }
 }
 
-#[derive(Debug, Clone, Default)]
-struct JarSnapshot {
-    header: Option<String>,
-    has_igneous: bool,
-}
-
-fn snapshot_of(state: &CookieJarState) -> JarSnapshot {
-    let now = Instant::now();
-    JarSnapshot {
-        header: state.header_value(now),
-        has_igneous: state.has_igneous(now),
-    }
-}
-
 fn valid_cookie_name(name: &str) -> bool {
     !name.is_empty()
         && name
@@ -317,23 +302,18 @@ fn valid_cookie_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
 }
 
-fn normalize_cookie_value(raw: &str) -> String {
-    let mut value = raw.trim();
-    if value.len() >= 2 {
-        let bytes = value.as_bytes();
-        if (bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"')
-            || (bytes[0] == b'\'' && bytes[bytes.len() - 1] == b'\'')
-        {
-            value = value[1..value.len() - 1].trim();
-        }
-    }
-    value.to_string()
-}
-
 static CLIENT_ID_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 fn next_client_id() -> String {
     format!("c{}", CLIENT_ID_COUNTER.fetch_add(1, Ordering::Relaxed))
+}
+
+/// Cached blocking SDK client for one cookie/route fingerprint.
+struct CachedSdkClient {
+    route: String,
+    fingerprint: String,
+    client: Arc<e_hentai_parser::Client>,
+    jar: e_hentai_parser::CookieJar,
 }
 
 /// A per-user HTTP session. Cloning shares the client, cookie jar and stable
@@ -344,8 +324,8 @@ pub struct UserSession {
     site: Arc<str>,
     base_url: &'static str,
     http: reqwest::Client,
-    jar: Arc<AsyncMutex<CookieJarState>>,
-    snapshot: Arc<StdMutex<JarSnapshot>>,
+    jar: Arc<StdMutex<CookieJarState>>,
+    sdk_client: Arc<StdMutex<Option<CachedSdkClient>>>,
 }
 
 impl std::fmt::Debug for UserSession {
@@ -383,7 +363,6 @@ impl UserSession {
             .build()
             .map_err(|e| format!("build exhentai HTTP client: {e}"))?;
         let state = CookieJarState::from_config(cfg);
-        let snap = snapshot_of(&state);
         let base_url = if site == SITE_EHENTAI {
             EHENTAI_URL
         } else {
@@ -394,8 +373,8 @@ impl UserSession {
             site: Arc::from(site),
             base_url,
             http,
-            jar: Arc::new(AsyncMutex::new(state)),
-            snapshot: Arc::new(StdMutex::new(snap)),
+            jar: Arc::new(StdMutex::new(state)),
+            sdk_client: Arc::new(StdMutex::new(None)),
         })
     }
 
@@ -411,69 +390,57 @@ impl UserSession {
         self.base_url
     }
 
-    pub fn http_client(&self) -> &reqwest::Client {
-        &self.http
-    }
-
-    fn update_snapshot(&self, state: &CookieJarState) {
-        let snap = snapshot_of(state);
-        let mut guard = self
-            .snapshot
+    /// Returns the current `Cookie` header value, if any. Expired cookies are
+    /// filtered at read time.
+    pub fn cookie_header(&self) -> Option<String> {
+        let state = self
+            .jar
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *guard = snap;
-    }
-
-    /// Returns the current `Cookie` header value, if any. Synchronous reads
-    /// use the snapshot maintained by every jar mutation.
-    pub fn cookie_header(&self) -> Option<String> {
-        self.snapshot
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .header
-            .clone()
-    }
-
-    pub async fn cookie_header_async(&self) -> Option<String> {
-        let state = self.jar.lock().await;
         state.header_value(Instant::now())
     }
 
     pub fn has_igneous(&self) -> bool {
-        self.snapshot
+        let state = self
+            .jar
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .has_igneous
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.has_igneous(Instant::now())
     }
 
-    /// Stores cookies from response `Set-Cookie` headers and returns the jar's
-    /// updated header state.
+    /// Stores cookies from response `Set-Cookie` headers.
     pub async fn absorb_response_headers(&self, headers: &HeaderMap) {
         let now = Instant::now();
-        let mut state = self.jar.lock().await;
+        let mut state = self
+            .jar
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         for value in headers.get_all(reqwest::header::SET_COOKIE) {
             if let Ok(raw) = value.to_str() {
                 state.update_from_set_cookie(raw, now);
             }
         }
         state.prune(now);
-        self.update_snapshot(&state);
     }
 
     /// Expires the igneous cookie if present. Reports whether one was present
     /// so callers only retry a heal when there was something to drop.
     pub async fn drop_igneous(&self) -> bool {
-        let mut state = self.jar.lock().await;
+        let mut state = self
+            .jar
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         state.prune(Instant::now());
-        let present = state.remove("igneous");
-        self.update_snapshot(&state);
-        present
+        state.remove("igneous")
     }
 
     /// Builds a fresh SDK cookie jar from the current session cookies.
     pub async fn sdk_jar(&self) -> e_hentai_parser::CookieJar {
         let jar = e_hentai_parser::CookieJar::new();
-        let state = self.jar.lock().await;
+        let state = self
+            .jar
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let now = Instant::now();
         for (name, value) in state.pairs(now) {
             jar.set(name, value);
@@ -501,27 +468,29 @@ impl UserSession {
         if updates.is_empty() {
             return;
         }
-        let mut state = self.jar.lock().await;
+        let mut state = self
+            .jar
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         state.prune(now);
         for (name, value) in updates {
             state.set(&name, &value, None);
         }
-        self.update_snapshot(&state);
     }
 
-    /// Builds the SDK configuration for a request target. The jar is supplied
-    /// by the caller so it can be recovered after the blocking call.
-    pub fn sdk_config(
-        &self,
-        target: &str,
-        jar: e_hentai_parser::CookieJar,
-    ) -> Result<e_hentai_parser::Config, String> {
-        use e_hentai_parser::{Config, Site};
+    /// Resolves the SDK site/base URL for a request target.
+    fn sdk_route(&self, target: &str) -> (e_hentai_parser::Site, &'static str, Option<Url>) {
+        use e_hentai_parser::Site;
 
         let mut site = if self.site() == SITE_EHENTAI {
             Site::EHentai
         } else {
             Site::ExHentai
+        };
+        let mut site_tag = if self.site() == SITE_EHENTAI {
+            SITE_EHENTAI
+        } else {
+            SITE_EXHENTAI
         };
         let mut base_url: Option<Url> = None;
         if let Ok(mut u) = Url::parse(target) {
@@ -529,8 +498,10 @@ impl UserSession {
                 let host = host.to_ascii_lowercase();
                 if host == "e-hentai.org" {
                     site = Site::EHentai;
+                    site_tag = SITE_EHENTAI;
                 } else if host == "exhentai.org" {
                     site = Site::ExHentai;
+                    site_tag = SITE_EXHENTAI;
                 } else if !host.is_empty() && matches!(u.scheme(), "http" | "https") {
                     let _ = u.set_username("");
                     let _ = u.set_password(None);
@@ -541,6 +512,27 @@ impl UserSession {
                 }
             }
         }
+        (site, site_tag, base_url)
+    }
+
+    fn sdk_route_key(&self, target: &str) -> String {
+        let (_, site_tag, base_url) = self.sdk_route(target);
+        match base_url {
+            Some(url) => format!("{site_tag}|{}", url.as_str()),
+            None => site_tag.to_string(),
+        }
+    }
+
+    /// Builds the SDK configuration for a request target. The jar is supplied
+    /// by the caller so it can be recovered after the blocking call.
+    pub fn sdk_config(
+        &self,
+        target: &str,
+        jar: e_hentai_parser::CookieJar,
+    ) -> Result<e_hentai_parser::Config, String> {
+        use e_hentai_parser::Config;
+
+        let (site, _site_tag, base_url) = self.sdk_route(target);
 
         let check_redirect: e_hentai_parser::RedirectCallback =
             Arc::new(|url: &Url, _via: &[Url]| {
@@ -565,16 +557,49 @@ impl UserSession {
         Ok(cfg)
     }
 
-    /// Constructs an SDK client inside `spawn_blocking`. The SDK's blocking
-    /// reqwest client must never be built or used directly on an async worker.
-    pub async fn sdk_client(&self, target: &str) -> Result<e_hentai_parser::Client, String> {
+    /// Returns a cached blocking SDK client for `target`, building one inside
+    /// `spawn_blocking` on a cache miss. The SDK's blocking reqwest client must
+    /// never be built or used directly on an async worker. Cache entries are
+    /// keyed by route and cookie fingerprint so cookie rotations and igneous
+    /// healing never reuse a client with stale credentials.
+    pub async fn sdk_client_for(
+        &self,
+        target: &str,
+    ) -> Result<(Arc<e_hentai_parser::Client>, e_hentai_parser::CookieJar), String> {
+        let route = self.sdk_route_key(target);
         let jar = self.sdk_jar().await;
-        let cfg = self.sdk_config(target, jar)?;
-        tokio::task::spawn_blocking(move || {
+        let fingerprint = crypto::sha256_hex(jar.header_value().as_bytes());
+        {
+            let guard = self
+                .sdk_client
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(cached) = guard.as_ref() {
+                if cached.route == route && cached.fingerprint == fingerprint {
+                    return Ok((cached.client.clone(), cached.jar.clone()));
+                }
+            }
+        }
+        let cfg = self.sdk_config(target, jar.clone())?;
+        let client = tokio::task::spawn_blocking(move || {
             e_hentai_parser::new_client(cfg).map_err(|e| e.to_string())
         })
         .await
-        .map_err(|e| format!("sdk client task failed: {e}"))?
+        .map_err(|e| format!("sdk client task failed: {e}"))??;
+        let client = Arc::new(client);
+        if crypto::sha256_hex(self.sdk_jar().await.header_value().as_bytes()) == fingerprint {
+            let mut guard = self
+                .sdk_client
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *guard = Some(CachedSdkClient {
+                route,
+                fingerprint,
+                client: client.clone(),
+                jar: jar.clone(),
+            });
+        }
+        Ok((client, jar))
     }
 
     /// Builds a raw async request with the shared browser headers and cookie
@@ -910,67 +935,6 @@ impl Service {
         Ok(())
     }
 
-    /// Returns the stored personal preference document.
-    pub async fn preferences(&self, user_id: Uuid) -> Result<serde_json::Value, String> {
-        let row = self.setting(user_id).await?;
-        match row {
-            Some(row) => {
-                let value = row.preferences;
-                if value.is_null() {
-                    Ok(serde_json::json!({}))
-                } else {
-                    Ok(value)
-                }
-            }
-            None => Ok(serde_json::json!({})),
-        }
-    }
-
-    /// Replaces the preference document for one user.
-    pub async fn save_preferences(
-        &self,
-        user_id: Uuid,
-        prefs: serde_json::Value,
-    ) -> Result<(), String> {
-        let prefs = if prefs.is_null() {
-            serde_json::json!({})
-        } else {
-            prefs
-        };
-        let encoded = prefs.to_string();
-        let row = self.setting(user_id).await?;
-        let now = Utc::now();
-        if row.is_none() {
-            self.db
-                .execute(
-                    sql::get("user_setting.insert_preferences"),
-                    vec![
-                        Arg::Blob(db::uuid_blob(user_id)),
-                        Arg::Text(STATUS_UNSET.to_string()),
-                        Arg::Text(SITE_EHENTAI.to_string()),
-                        Arg::Text(encoded),
-                        db::ts_arg(now),
-                        db::ts_arg(now),
-                    ],
-                )
-                .await
-                .map_err(|e| format!("save preferences: {e}"))?;
-        } else {
-            self.db
-                .execute(
-                    sql::get("user_setting.update_preferences"),
-                    vec![
-                        Arg::Text(encoded),
-                        db::ts_arg(now),
-                        Arg::Blob(db::uuid_blob(user_id)),
-                    ],
-                )
-                .await
-                .map_err(|e| format!("save preferences: {e}"))?;
-        }
-        Ok(())
-    }
-
     /// Updates only the preferred upstream site.
     pub async fn save_site(&self, user_id: Uuid, site: &str) -> Result<String, String> {
         let normalized = normalize_site(site)?;
@@ -1045,7 +1009,6 @@ impl Service {
             cookie_status: db::col_str(&row, "cookie_status"),
             cookie_verified_at: db::col_time(&row, "cookie_verified_at"),
             site: db::col_str(&row, "site"),
-            preferences: db::col_json(&row, "preferences"),
             updated_at: db::col_time(&row, "updated_at"),
         }))
     }
@@ -1056,7 +1019,6 @@ struct SettingRow {
     cookie_status: String,
     cookie_verified_at: Option<DateTime<Utc>>,
     site: String,
-    preferences: serde_json::Value,
     updated_at: Option<DateTime<Utc>>,
 }
 
@@ -1114,5 +1076,63 @@ mod tests {
         assert!(header.contains("sk=fresh"));
         assert!(header.contains("uconfig=from-sdk"));
         assert!(state.remove("uconfig"));
+    }
+
+    #[test]
+    fn session_cookie_reads_filter_expired_entries() {
+        let cfg = CookieConfig {
+            ipb_member_id: "1".into(),
+            ipb_pass_hash: "x".into(),
+            igneous: "old-igneous".into(),
+        };
+        let session = UserSession::new(SITE_EXHENTAI, &cfg).expect("session");
+        {
+            let mut state = session
+                .jar
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let past = Instant::now() - Duration::from_secs(1);
+            state.cookies.insert(
+                "expired".to_string(),
+                StoredCookie {
+                    value: "gone".to_string(),
+                    expires_at: Some(past),
+                },
+            );
+            state.cookies.insert(
+                "igneous".to_string(),
+                StoredCookie {
+                    value: "old-igneous".to_string(),
+                    expires_at: Some(past),
+                },
+            );
+        }
+        assert!(!session.has_igneous());
+        let header = session.cookie_header().expect("cookie header");
+        assert!(!header.contains("expired="));
+        assert!(!header.contains("igneous="));
+        assert!(header.contains("ipb_member_id=1"));
+    }
+
+    #[test]
+    fn cookies_are_scoped_to_upstream_sites_only() {
+        for allowed in [
+            "https://exhentai.org/g/1/t/",
+            "https://i.exhentai.org/h/1.jpg",
+            "https://e-hentai.org/s/a/1-1",
+            "https://api.e-hentai.org/x",
+        ] {
+            assert!(target_host_allows_cookies(allowed), "{allowed}");
+        }
+        for denied in [
+            "https://evil.example/",
+            "https://exhentai.org.evil.example/",
+            "https://notexhentai.org/",
+            "https://e-hentai.org.cn/",
+            "http://",
+            "not a url",
+        ] {
+            assert!(!target_host_allows_cookies(denied), "{denied}");
+        }
     }
 }

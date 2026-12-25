@@ -21,24 +21,6 @@ pub enum Arg {
     Blob(Vec<u8>),
 }
 
-pub fn text_arg(s: impl Into<String>) -> Arg {
-    Arg::Text(s.into())
-}
-
-pub fn opt_text(v: Option<String>) -> Arg {
-    match v {
-        Some(s) => Arg::Text(s),
-        None => Arg::Null,
-    }
-}
-
-pub fn opt_int(v: Option<i64>) -> Arg {
-    match v {
-        Some(n) => Arg::Int(n),
-        None => Arg::Null,
-    }
-}
-
 pub fn ts_arg(dt: DateTime<Utc>) -> Arg {
     Arg::Text(format_db_time(dt))
 }
@@ -52,13 +34,6 @@ pub fn opt_ts_arg(dt: Option<DateTime<Utc>>) -> Arg {
 
 pub fn json_arg(value: &serde_json::Value) -> Arg {
     Arg::Text(value.to_string())
-}
-
-pub fn opt_json_arg(value: Option<&serde_json::Value>) -> Arg {
-    match value {
-        Some(v) => Arg::Text(v.to_string()),
-        None => Arg::Null,
-    }
 }
 
 pub fn format_db_time(dt: DateTime<Utc>) -> String {

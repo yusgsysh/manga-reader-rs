@@ -81,20 +81,8 @@ pub fn json_created<T: Serialize>(value: &T) -> Response {
     json(StatusCode::CREATED, value)
 }
 
-pub fn json_accepted<T: Serialize>(value: &T) -> Response {
-    json(StatusCode::ACCEPTED, value)
-}
-
 pub fn error_json(status: StatusCode, message: &str) -> Response {
     ApiError::new(status, message).into_response()
-}
-
-pub fn with_header(mut resp: Response, name: &'static str, value: &str) -> Response {
-    if let Ok(v) = HeaderValue::from_str(value) {
-        resp.headers_mut()
-            .insert(header::HeaderName::from_static(name), v);
-    }
-    resp
 }
 
 pub fn append_set_cookie(resp: &mut Response, cookie: String) {
@@ -157,19 +145,6 @@ pub fn make_cookie(
         }
     }
     c
-}
-
-pub fn html_response(
-    status: StatusCode,
-    content_type: &str,
-    body: impl Into<axum::body::Body>,
-) -> Response {
-    let mut resp = Response::new(body.into());
-    *resp.status_mut() = status;
-    if let Ok(v) = HeaderValue::from_str(content_type) {
-        resp.headers_mut().insert(header::CONTENT_TYPE, v);
-    }
-    resp
 }
 
 pub fn parse_json_body<T: serde::de::DeserializeOwned>(

@@ -23,10 +23,10 @@ use e_hentai_parser::{
 };
 use futures_util::future::join_all;
 use futures_util::stream::Stream;
-use reqwest::header::{HeaderMap, CONTENT_TYPE, LOCATION, REFERER};
+use reqwest::header::{CONTENT_TYPE, LOCATION, REFERER};
 use reqwest::{Method, StatusCode};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::watch;
 use url::Url;
 
 use crate::models::{GalleryPageThumb, ListingNav, ListingResult};
@@ -37,15 +37,6 @@ pub const EHENTAI_URL: &str = "https://e-hentai.org";
 pub const SITE_EXHENTAI: &str = "exhentai";
 pub const SITE_EHENTAI: &str = "e-hentai";
 pub const UPSTREAM_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/139.0.0.0 Safari/537.36";
-
-#[allow(non_upper_case_globals)]
-pub const ExhentaiURL: &str = EXHENTAI_URL;
-#[allow(non_upper_case_globals)]
-pub const EHentaiURL: &str = EHENTAI_URL;
-#[allow(non_upper_case_globals)]
-pub const SiteExHentai: &str = SITE_EXHENTAI;
-#[allow(non_upper_case_globals)]
-pub const SiteEHentai: &str = SITE_EHENTAI;
 
 /// Bound for each HTML/JSON document fetch and SDK attempt.
 pub const UPSTREAM_DOC_TIMEOUT: Duration = Duration::from_secs(15);
@@ -124,30 +115,6 @@ impl ExError {
         matches!(self, ExError::SadPanda)
     }
 
-    pub fn is_ip_banned(&self) -> bool {
-        matches!(self, ExError::IPBanned)
-    }
-
-    pub fn is_image_too_large(&self) -> bool {
-        matches!(self, ExError::ImageTooLarge)
-    }
-
-    pub fn is_request_failed(&self) -> bool {
-        matches!(self, ExError::RequestFailed(_))
-    }
-
-    pub fn is_parsing_failed(&self) -> bool {
-        matches!(self, ExError::ParsingFailed(_))
-    }
-
-    pub fn is_api_error(&self) -> bool {
-        matches!(self, ExError::ApiError(_))
-    }
-
-    pub fn is_no_metadata(&self) -> bool {
-        matches!(self, ExError::NoMetadata)
-    }
-
     /// Human-readable, URL-sanitized message.
     pub fn message(&self) -> String {
         self.to_string()
@@ -182,10 +149,6 @@ impl From<SdkError> for ExError {
 
 pub fn is_permanent_upstream_error(err: &ExError) -> bool {
     err.is_permanent()
-}
-
-pub fn http_status_code(err: &ExError) -> Option<u16> {
-    err.status_code()
 }
 
 fn lock_unpoison<T>(m: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -279,13 +242,16 @@ fn is_blocked_ip_v4(v4: std::net::Ipv4Addr) -> bool {
 
 pub fn is_blocked_internal_host(host: &str) -> bool {
     let host = host.trim().to_ascii_lowercase();
+    // A trailing DNS root dot is the same host (`localhost.` resolves to
+    // loopback just like `localhost`).
+    let host = host.trim_end_matches('.');
     if host == "localhost" || host == "127.0.0.1" || host == "::1" {
         return true;
     }
     let unbracketed = host
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(host.as_str());
+        .unwrap_or(host);
     if let Ok(ip) = unbracketed.parse::<std::net::IpAddr>() {
         return is_blocked_ip(ip);
     }
@@ -400,14 +366,13 @@ fn find_ascii_case_insensitive(haystack: &[u8], needle: &[u8], from: usize) -> O
 pub fn classify_page(data: &[u8]) -> PageClass {
     let mut has_text = false;
     let mut in_body = false;
-    let mut raw_tag: Option<&'static str> = None;
+    let mut raw_tag: Option<&'static [u8]> = None;
     let mut ip_banned = false;
     let mut i = 0usize;
 
     while i < data.len() {
-        if let Some(tag) = raw_tag {
-            let closing = format!("</{tag}");
-            let Some(found) = find_ascii_case_insensitive(data, closing.as_bytes(), i) else {
+        if let Some(closing) = raw_tag {
+            let Some(found) = find_ascii_case_insensitive(data, closing, i) else {
                 if found_text(data, i, data.len()) {
                     has_text = true;
                 }
@@ -465,18 +430,18 @@ pub fn classify_page(data: &[u8]) -> PageClass {
                 .position(|&b| b == b'>')
                 .map(|p| j + p + 1)
                 .unwrap_or(data.len());
-            let lower = tag_name_lower(name);
+            let is_body = name.eq_ignore_ascii_case(b"body");
             if is_end {
-                if lower == "body" {
+                if is_body {
                     in_body = false;
                 }
-            } else if lower == "body" {
+            } else if is_body {
                 in_body = true;
             }
-            if lower == "script" {
-                raw_tag = Some("script");
-            } else if lower == "style" {
-                raw_tag = Some("style");
+            if name.eq_ignore_ascii_case(b"script") {
+                raw_tag = Some(b"</script");
+            } else if name.eq_ignore_ascii_case(b"style") {
+                raw_tag = Some(b"</style");
             }
             i = tag_end;
             continue;
@@ -518,10 +483,6 @@ fn find_subslice(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
         .windows(needle.len())
         .position(|w| w == needle)
         .map(|p| from + p)
-}
-
-fn tag_name_lower(raw: &[u8]) -> String {
-    raw.iter().map(|b| b.to_ascii_lowercase() as char).collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -762,10 +723,6 @@ pub fn clear_fetch_cache() {
     lock_unpoison(&FETCH_CACHE).clear();
 }
 
-pub fn fetch_cache_entry_count() -> usize {
-    lock_unpoison(&FETCH_CACHE).len()
-}
-
 /// Drops cache entries and the heal gate belonging to one session identity.
 pub fn release_client(client_id: &str) {
     let prefix = format!("{client_id}|");
@@ -804,16 +761,6 @@ fn heal_gate_record(client_id: &str, ok: bool) {
     }
 }
 
-pub fn clear_heal_gates() {
-    lock_unpoison(&HEAL_GATES).clear();
-}
-
-pub fn reset_for_tests() {
-    clear_fetch_cache();
-    clear_heal_gates();
-    clear_listing_cursors();
-}
-
 fn log_igneous_heal(target: &str) {
     let safe = sanitize_url(target);
     crate::log_event!(
@@ -837,15 +784,12 @@ where
     T: Send + 'static,
     F: Fn(&e_hentai_parser::Client) -> Result<T, SdkError> + Send + Sync + 'static,
 {
-    let jar = session.sdk_jar().await;
-    let cfg = session
-        .sdk_config(target, jar.clone())
+    let (client, jar) = session
+        .sdk_client_for(target)
+        .await
         .map_err(ExError::RequestFailed)?;
     let joined = tokio::task::spawn_blocking(move || {
-        let result = match e_hentai_parser::new_client(cfg) {
-            Ok(client) => call(&client),
-            Err(err) => Err(err),
-        };
+        let result = call(&client);
         (result, jar)
     })
     .await
@@ -936,11 +880,7 @@ fn reqwest_failure(err: &reqwest::Error) -> ExError {
 
 struct RawResponse {
     status: StatusCode,
-    #[allow(dead_code)]
-    headers: HeaderMap,
     body: Vec<u8>,
-    #[allow(dead_code)]
-    final_url: Url,
 }
 
 async fn raw_request_follow(
@@ -1061,18 +1001,12 @@ async fn raw_fetch_bytes(
     max_bytes: usize,
 ) -> Result<RawResponse, ExError> {
     let started = Instant::now();
-    let (resp, final_url) =
+    let (resp, _final_url) =
         raw_request_follow(session, method, target, body, content_type, timeout).await?;
     let status = resp.status();
-    let headers = resp.headers().clone();
     let deadline = started + timeout;
     let body = read_body_limited(resp, max_bytes, deadline).await?;
-    Ok(RawResponse {
-        status,
-        headers,
-        body,
-        final_url,
-    })
+    Ok(RawResponse { status, body })
 }
 
 async fn raw_open_stream(
@@ -1301,13 +1235,6 @@ pub async fn get_gallery_pages_direct(
     fetch_gallery_pages_uncached(session, gallery_url).await
 }
 
-pub async fn scrape_gallery_pages(
-    session: &UserSession,
-    gallery_url: &str,
-) -> Result<GalleryPages, ExError> {
-    fetch_gallery_pages(session, gallery_url).await
-}
-
 pub async fn scrape_gallery_total(
     session: &UserSession,
     gallery_url: &str,
@@ -1430,23 +1357,6 @@ where
             "gallery pages walk timed out".to_string(),
         )),
     }
-}
-
-/// Streams page batches through an mpsc channel, preserving page order.
-pub async fn stream_gallery_pages(
-    session: &UserSession,
-    gallery_url: &str,
-    tx: mpsc::Sender<PageBatch>,
-) -> Result<(), ExError> {
-    walk_gallery_pages(session, gallery_url, move |batch| {
-        let tx = tx.clone();
-        async move {
-            tx.send(batch).await.map_err(|_| {
-                ExError::RequestFailed("gallery pages stream receiver closed".to_string())
-            })
-        }
-    })
-    .await
 }
 
 /// Fetches the sprite thumbnail geometry for one page index, without walking
@@ -1631,15 +1541,6 @@ fn apply_nav_options(pairs: &mut Vec<(String, String)>, nav: Option<&ListingNavO
             set_query_param(pairs, "jump", &nav.jump);
         }
     }
-}
-
-#[allow(dead_code)]
-fn query_to_string(query: &e_hentai_parser::Query) -> String {
-    let pairs: Vec<(String, String)> = query
-        .iter()
-        .map(|(k, v)| (k.to_string(), v.to_string()))
-        .collect();
-    encode_pairs(&pairs)
 }
 
 pub async fn scrape_gallery_list(
@@ -1845,10 +1746,6 @@ pub async fn download_torrent(session: &UserSession, raw_url: &str) -> Result<Ve
         )));
     }
     Ok(raw.body)
-}
-
-pub async fn fetch_torrent(session: &UserSession, raw_url: &str) -> Result<Vec<u8>, ExError> {
-    download_torrent(session, raw_url).await
 }
 
 pub fn torrent_filename(name: &str, gtid: &str) -> String {
@@ -2081,13 +1978,6 @@ pub async fn fetch_page_image_url(
     })
     .await?;
     Ok((image.image_url, image.nl_fallback_url))
-}
-
-pub async fn scrape_page_image_url(
-    session: &UserSession,
-    page_url: &str,
-) -> Result<(String, String), ExError> {
-    fetch_page_image_url(session, page_url).await
 }
 
 /// Opens an upstream image response, following validated redirects and

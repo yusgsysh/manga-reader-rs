@@ -230,47 +230,6 @@ pub fn parse_page_thumb_request(
     })
 }
 
-pub async fn parse_query_params(
-    Query(params): Query<HashMap<String, String>>,
-) -> HashMap<String, String> {
-    params
-}
-
-pub fn crop_sprite_with_codec(
-    codec: &crate::webpcodec::WebpCodec,
-    sprite_url: &str,
-    sprite_bytes: &[u8],
-    rect: CropRect,
-    cache: &DecodedSpriteCache,
-) -> Result<Vec<u8>, String> {
-    let sprite = if let Some(shared) = cache.get(sprite_url) {
-        shared
-    } else {
-        let img = codec
-            .decode(sprite_bytes)
-            .map_err(|e| format!("decode sprite: {e}"))?;
-        crate::imageproc::validate_sprite_dimensions(img.width, img.height)?;
-        let shared = Arc::new(CachedSprite::new(img.width, img.height, img.rgba));
-        cache.put(sprite_url.to_string(), shared.clone());
-        shared
-    };
-    let crop = crate::imageproc::crop_and_trim(
-        &sprite.rgba,
-        sprite.width,
-        sprite.height,
-        rect.x,
-        rect.y,
-        rect.w,
-        rect.h,
-    )?;
-    codec.encode_rgba(
-        &crop.rgba,
-        crop.width,
-        crop.height,
-        crate::imageproc::DEFAULT_CROP_QUALITY,
-    )
-}
-
 use std::collections::HashMap as StdHashMap;
 use std::sync::LazyLock;
 
@@ -338,10 +297,18 @@ async fn decode_sprite_shared(
         if let Some(shared) = cache_for_flight.get(&url) {
             return Ok(DecodedSprite { sprite: shared });
         }
-        let img = codec
-            .decode(&bytes)
-            .map_err(|e| format!("decode sprite: {e}"))?;
-        crate::imageproc::validate_sprite_dimensions(img.width, img.height)?;
+        let img = tokio::task::spawn_blocking(move || {
+            // Reject an oversized canvas from the header before libwebp or the
+            // pure-Rust decoder allocates the full RGBA buffer.
+            crate::imageproc::probe_sprite(&bytes)?;
+            let img = codec
+                .decode(&bytes)
+                .map_err(|e| format!("decode sprite: {e}"))?;
+            crate::imageproc::validate_sprite_dimensions(img.width, img.height)?;
+            Ok::<_, String>(img)
+        })
+        .await
+        .map_err(|e| format!("decode sprite task failed: {e}"))??;
         let shared = Arc::new(CachedSprite::new(img.width, img.height, img.rgba));
         cache_for_flight.put(url.clone(), shared.clone());
         Ok(DecodedSprite { sprite: shared })
@@ -357,21 +324,26 @@ async fn crop_sprite_rgba(
     rect: CropRect,
 ) -> Result<Vec<u8>, String> {
     let shared = decode_sprite_shared(state, sprite_url, sprite_bytes).await?;
-    let crop = crate::imageproc::crop_and_trim(
-        &shared.rgba,
-        shared.width,
-        shared.height,
-        rect.x,
-        rect.y,
-        rect.w,
-        rect.h,
-    )?;
-    state.webp.encode_rgba(
-        &crop.rgba,
-        crop.width,
-        crop.height,
-        crate::imageproc::DEFAULT_CROP_QUALITY,
-    )
+    let codec = state.webp.clone();
+    tokio::task::spawn_blocking(move || {
+        let crop = crate::imageproc::crop_and_trim(
+            shared.rgba.as_slice(),
+            shared.width,
+            shared.height,
+            rect.x,
+            rect.y,
+            rect.w,
+            rect.h,
+        )?;
+        codec.encode_rgba(
+            &crop.rgba,
+            crop.width,
+            crop.height,
+            crate::imageproc::DEFAULT_CROP_QUALITY,
+        )
+    })
+    .await
+    .map_err(|e| format!("crop task failed: {e}"))?
 }
 
 async fn load_or_fetch_sprite(
@@ -746,5 +718,80 @@ mod tests {
         assert!(cache.get("b").is_some());
         std::thread::sleep(Duration::from_millis(30));
         assert!(cache.get("b").is_none());
+    }
+
+    #[test]
+    fn thumbnail_request_parsing_enforces_bounds_and_allowlists() {
+        let mut params = HashMap::new();
+        for (key, value) in [
+            ("url", "https://cdn.hath.network/a.webp"),
+            ("x", "0"),
+            ("y", "10"),
+            ("w", "4096"),
+            ("h", "1"),
+        ] {
+            params.insert(key.to_string(), value.to_string());
+        }
+        let req = parse_page_thumb_request(&params).expect("valid direct request");
+        assert!(!req.by_index);
+        assert_eq!(req.sprite_url, "https://cdn.hath.network/a.webp");
+        assert_eq!(
+            req.rect,
+            CropRect {
+                x: 0,
+                y: 10,
+                w: 4096,
+                h: 1
+            }
+        );
+        for (key, bad) in [
+            ("w", "0"),
+            ("h", "4097"),
+            ("x", "-1"),
+            ("y", ""),
+            ("w", "abc"),
+            ("url", "https://localhost/a.webp"),
+            ("url", "https://evil.example/a.webp"),
+        ] {
+            let mut bad_params = params.clone();
+            bad_params.insert(key.to_string(), bad.to_string());
+            assert!(
+                parse_page_thumb_request(&bad_params).is_err(),
+                "{key}={bad:?} must be rejected"
+            );
+        }
+        let mut indexed = HashMap::new();
+        indexed.insert("id".to_string(), "123".to_string());
+        indexed.insert("token".to_string(), "tok".to_string());
+        indexed.insert("index".to_string(), "4".to_string());
+        let req = parse_page_thumb_request(&indexed).expect("index request");
+        assert!(req.by_index);
+        assert_eq!(req.gallery_id, 123);
+        assert_eq!(req.index, 4);
+        for (key, value) in [("index", "-1"), ("index", ""), ("id", "x"), ("token", "")] {
+            let mut bad = indexed.clone();
+            bad.insert(key.to_string(), value.to_string());
+            assert!(parse_page_thumb_request(&bad).is_err(), "{key}={value:?}");
+        }
+    }
+
+    #[test]
+    fn error_classifiers_match_historical_sprite_expiry_flow() {
+        assert!(is_bounds_error("crop rectangle out of bounds: x"));
+        assert!(!is_bounds_error("decorate failed"));
+        assert!(is_expired_sprite_error(
+            "request failed: HTTP 404: not found"
+        ));
+        assert!(!is_expired_sprite_error("request failed: HTTP 500"));
+        let rect = CropRect {
+            x: 1,
+            y: 2,
+            w: 3,
+            h: 4,
+        };
+        assert_eq!(
+            digest_crop("https://cdn.hath.network/s.webp", rect),
+            imagecache::sha256_hex("https://cdn.hath.network/s.webp|1|2|3|4")
+        );
     }
 }

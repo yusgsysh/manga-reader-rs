@@ -143,12 +143,6 @@ pub enum RotateError {
     Internal,
 }
 
-impl RotateError {
-    pub fn is_invalid(&self) -> bool {
-        matches!(self, RotateError::InvalidRefreshToken)
-    }
-}
-
 impl std::fmt::Display for RotateError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -3722,5 +3716,100 @@ mod tests {
             open_totp_secret(&key, &sealed).expect("open"),
             "JBSWY3DPEHPK3PXP"
         );
+    }
+
+    async fn temp_auth_db(label: &str) -> (Db, std::path::PathBuf) {
+        let path =
+            std::env::temp_dir().join(format!("manga-auth-{label}-{}.db", uuid::Uuid::now_v7()));
+        let path_str = path.to_string_lossy().to_string();
+        let db = Db::new("sqlite", &path_str).await.expect("open sqlite");
+        (db, path)
+    }
+
+    async fn seed_user(db: &Db, id: uuid::Uuid, username: &str) {
+        let now = Utc::now();
+        db.execute(
+            sql::get("auth.insert_user"),
+            vec![
+                Arg::Blob(uuid_blob(id)),
+                Arg::Text(username.to_string()),
+                Arg::Text("hash".to_string()),
+                Arg::Text("user".to_string()),
+                Arg::Text(STATUS_ACTIVE.to_string()),
+                ts_arg(now),
+                ts_arg(now),
+            ],
+        )
+        .await
+        .expect("insert user");
+    }
+
+    #[tokio::test]
+    async fn totp_code_cannot_be_replayed() {
+        let (db, path) = temp_auth_db("totp-replay").await;
+        let secret = "0123456789abcdef0123456789abcdef";
+        let service = AuthService::new(db.clone(), AuthConfig::default(), secret.to_string());
+        let user_id = uuid::Uuid::now_v7();
+        seed_user(&db, user_id, "totp-user").await;
+        let totp_secret = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP";
+        let step = Utc::now().timestamp() / TOTP_PERIOD_SECS;
+        let code = totp_for_verification(totp_secret)
+            .expect("totp")
+            .generate((step as u64) * TOTP_PERIOD_SECS as u64);
+        assert!(service
+            .consume_totp_step(user_id, totp_secret, &code)
+            .await
+            .expect("first verification"));
+        assert!(
+            !service
+                .consume_totp_step(user_id, totp_secret, &code)
+                .await
+                .expect("replay check"),
+            "the same TOTP code must not verify twice"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn recovery_code_is_single_use_across_connections() {
+        let (db1, path) = temp_auth_db("recovery-race").await;
+        let path_str = path.to_string_lossy().to_string();
+        let db2 = Db::new("sqlite", &path_str).await.expect("second sqlite");
+        let secret = "0123456789abcdef0123456789abcdef";
+        let service1 = AuthService::new(db1.clone(), AuthConfig::default(), secret.to_string());
+        let service2 = AuthService::new(db2.clone(), AuthConfig::default(), secret.to_string());
+        let user_id = uuid::Uuid::now_v7();
+        seed_user(&db1, user_id, "recovery-user").await;
+        let code = "ABCD-EFGH-JKLM-NPQR";
+        let hashes = recovery_hashes_json(&[recovery_code_hash(secret, code)]);
+        db1.execute(
+            "UPDATE users SET recovery_code_hashes = CAST(? AS JSONB), recovery_codes_version = 0 WHERE id = ?",
+            vec![
+                Arg::Text(hashes),
+                Arg::Blob(uuid_blob(user_id)),
+            ],
+        )
+        .await
+        .expect("seed recovery codes");
+        let (first, second) = tokio::join!(
+            service1.consume_recovery_code(user_id, code),
+            service2.consume_recovery_code(user_id, code),
+        );
+        let first = first.expect("first result");
+        let second = second.expect("second result");
+        assert_eq!(
+            u8::from(first) + u8::from(second),
+            1,
+            "exactly one connection may consume the recovery code"
+        );
+        let row = db1
+            .fetch_one(
+                "SELECT COALESCE(CAST(recovery_code_hashes AS TEXT), '') AS hashes FROM users WHERE id = ?",
+                vec![Arg::Blob(uuid_blob(user_id))],
+            )
+            .await
+            .expect("read hashes");
+        assert_eq!(col_str(&row, "hashes"), "[]");
+        let _ = std::fs::remove_file(&path);
     }
 }

@@ -1,12 +1,10 @@
 //! Shared handler helpers: principal extraction, path parsing, upstream
 //! session resolution, gallery prefetch and sync hooks.
 
-use axum::http::StatusCode;
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
 use crate::app::SharedState;
-use crate::auth::Principal;
 use crate::gallerycache;
 use crate::http::ApiError;
 use crate::models::{self, GallerySnapshot};
@@ -15,10 +13,6 @@ use crate::usercookie::UserSession;
 pub const ENTITY_BOOKSHELF: &str = "bookshelf";
 pub const ENTITY_READING_PROGRESS: &str = "reading_progress";
 pub const ENTITY_GALLERY_CACHE: &str = "gallery_cache";
-
-pub fn require_user(principal: &Principal) -> Uuid {
-    principal.id
-}
 
 pub fn parse_gallery_path(id: &str, token: &str) -> Result<(i64, String), ApiError> {
     let gid: i64 = id
@@ -29,14 +23,6 @@ pub fn parse_gallery_path(id: &str, token: &str) -> Result<(i64, String), ApiErr
         return Err(ApiError::bad_request("invalid gallery token"));
     }
     Ok((gid, token.to_string()))
-}
-
-pub fn parse_uuid_param(raw: &str) -> Result<Uuid, ApiError> {
-    let id = Uuid::parse_str(raw.trim()).map_err(|_| ApiError::bad_request("invalid id"))?;
-    if id.is_nil() {
-        return Err(ApiError::bad_request("invalid id"));
-    }
-    Ok(id)
 }
 
 pub async fn upstream_session(state: &SharedState, user_id: Uuid) -> Result<UserSession, ApiError> {
@@ -286,8 +272,4 @@ pub async fn cleanup_gallery_cache(state: &SharedState) {
             );
         }
     }
-}
-
-pub fn internal_error(msg: &str) -> ApiError {
-    ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, msg)
 }

@@ -20,7 +20,14 @@ INSERT INTO sync_state ("key", "value", updated_at) VALUES (?, ?, CAST(? AS TIME
 UPDATE sync_state SET "value" = ?, updated_at = CAST(? AS TIMESTAMPTZ) WHERE "key" = ?
 
 -- name: sync.pending_tombstones
-SELECT user_id, entity, gallery_id, token, op, CAST(changed_at AS TEXT) AS changed_at FROM sync_change ORDER BY id ASC
+SELECT user_id, entity, gallery_id, token, op, CAST(changed_at AS TEXT) AS changed_at
+FROM (
+  SELECT user_id, entity, gallery_id, token, op, changed_at,
+         ROW_NUMBER() OVER (PARTITION BY user_id, entity, gallery_id, token ORDER BY id DESC) AS rn
+  FROM sync_change
+  WHERE user_id IN (?, ?)
+) latest
+WHERE rn = 1 AND op = 'delete'
 
 -- name: sync.reading_progress_updated_at
 SELECT CAST(updated_at AS TEXT) AS updated_at FROM reading_progress WHERE user_id = ? AND gallery_id = ? AND token = ? LIMIT 1

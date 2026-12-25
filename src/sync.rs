@@ -17,12 +17,13 @@
 
 use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock};
 use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, Path, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, State};
 use axum::http::header::{self, HeaderMap, HeaderValue};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -268,15 +269,6 @@ pub struct Change {
     pub row: Option<Row>,
 }
 
-/// Identifies a synced record by its composite primary key.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct Key {
-    #[serde(default)]
-    pub gallery_id: i64,
-    #[serde(default)]
-    pub token: String,
-}
-
 /// Body of `POST /api/sync/push`.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct PushRequest {
@@ -490,11 +482,6 @@ struct RateBucket {
 }
 
 impl SyncService {
-    /// Spawn the outbound sync engine on the current Tokio runtime.
-    pub fn spawn_engine(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
-        tokio::spawn(self.clone().run_engine())
-    }
-
     /// Build the sync service. `request_timeout` bounds one push exchange
     /// (zero falls back to 30s, mirroring the Go engine default).
     pub fn new(db: Db, host_enabled: bool, request_timeout: Duration) -> Arc<Self> {
@@ -1271,22 +1258,6 @@ impl SyncService {
 // Recording error helper
 // ---------------------------------------------------------------------------
 
-/// Log a failed outbox append with context; handlers use it so a lost
-/// notification is visible without failing the user operation.
-pub fn log_record_error<E: std::fmt::Display>(err: E, entity: &str, gallery_id: i64, token: &str) {
-    let msg = err.to_string();
-    if !msg.is_empty() {
-        crate::log_event!(
-            Warn,
-            "sync record failed",
-            "entity" => entity,
-            "id" => gallery_id,
-            "token" => token,
-            "error" => msg.as_str()
-        );
-    }
-}
-
 // ---------------------------------------------------------------------------
 // State storage helpers
 // ---------------------------------------------------------------------------
@@ -1368,9 +1339,18 @@ fn clamp_future_timestamp(t: &DateTime<Utc>) -> DateTime<Utc> {
     }
 }
 
-async fn pending_tombstones(db: &Db) -> Result<HashMap<ChangeKey, DateTime<Utc>>, String> {
+async fn pending_tombstones(
+    db: &Db,
+    owner: Uuid,
+) -> Result<HashMap<ChangeKey, DateTime<Utc>>, String> {
     let rows = db
-        .fetch_all(sql::get("sync.pending_tombstones"), vec![])
+        .fetch_all(
+            sql::get("sync.pending_tombstones"),
+            vec![
+                Arg::Blob(uuid_blob(owner)),
+                Arg::Blob(uuid_blob(Uuid::nil())),
+            ],
+        )
         .await
         .map_err(|e| format!("read pending tombstones: {e}"))?;
     let mut tombstones: HashMap<ChangeKey, DateTime<Utc>> = HashMap::new();
@@ -1399,7 +1379,7 @@ async fn pending_tombstones(db: &Db) -> Result<HashMap<ChangeKey, DateTime<Utc>>
 /// Returns `(applied, skipped)`. Invalid rows are counted as skipped rather
 /// than aborting the batch.
 pub async fn apply_changes(db: &Db, changes: &[Change], owner: Uuid) -> Result<(i64, i64), String> {
-    let tombstones = pending_tombstones(db).await?;
+    let tombstones = pending_tombstones(db, owner).await?;
     let mut applied = 0i64;
     let mut skipped = 0i64;
     for original in changes {
@@ -2341,22 +2321,16 @@ fn bearer_token(headers: &HeaderMap) -> Option<String> {
     Some(value.to_string())
 }
 
-fn rate_limit_key(headers: &HeaderMap) -> String {
-    if let Some(v) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
-        if let Some(first) = v.split(',').next() {
-            let t = first.trim();
-            if !t.is_empty() {
-                return t.to_string();
-            }
-        }
-    }
-    if let Some(v) = headers.get("x-real-ip").and_then(|v| v.to_str().ok()) {
-        let t = v.trim();
-        if !t.is_empty() {
-            return t.to_string();
-        }
-    }
-    "remote".to_string()
+fn rate_limit_key(cfg: &crate::config::Config, peer: IpAddr, headers: &HeaderMap) -> String {
+    let forwarded = headers
+        .get("x-forwarded-for")
+        .and_then(|value| value.to_str().ok());
+    cfg.client_ip(peer, forwarded).to_string()
+}
+
+fn peer_ip(peer: Option<&Extension<ConnectInfo<SocketAddr>>>) -> IpAddr {
+    peer.map(|ext| (ext.0).0.ip())
+        .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST))
 }
 
 /// Remove `user:password@` userinfo from URLs embedded in an error message
@@ -2414,11 +2388,11 @@ struct SyncIdentity {
 async fn authenticate_sync_key(
     svc: &SyncService,
     headers: &HeaderMap,
+    remote: &str,
 ) -> Result<SyncIdentity, ApiError> {
-    let remote = rate_limit_key(headers);
     let raw = match bearer_token(headers) {
         Some(t) => t,
-        None => return Err(svc.reject_sync_key(headers, &remote, "missing bearer key")),
+        None => return Err(svc.reject_sync_key(headers, remote, "missing bearer key")),
     };
     let prefix: String = raw.chars().take(12).collect();
     let hash = crate::crypto::token_hash(&raw);
@@ -2430,7 +2404,7 @@ async fn authenticate_sync_key(
             vec![Arg::Text(prefix), Arg::Text(STATUS_ACTIVE.to_string())],
         )
         .await
-        .map_err(|_| svc.reject_sync_key(headers, &remote, "key lookup failed"))?;
+        .map_err(|_| svc.reject_sync_key(headers, remote, "key lookup failed"))?;
 
     let mut matched: Option<(Uuid, Uuid, Option<DateTime<Utc>>)> = None;
     for row in &rows {
@@ -2446,12 +2420,12 @@ async fn authenticate_sync_key(
     }
     let (key_id, user_id, expires_at) = match matched {
         Some(m) => m,
-        None => return Err(svc.reject_sync_key(headers, &remote, "key not found")),
+        None => return Err(svc.reject_sync_key(headers, remote, "key not found")),
     };
     let now = Utc::now();
     if let Some(expires_at) = expires_at {
         if !expires_at.gt(&now) {
-            return Err(svc.reject_sync_key(headers, &remote, "key expired"));
+            return Err(svc.reject_sync_key(headers, remote, "key expired"));
         }
     }
 
@@ -2462,13 +2436,13 @@ async fn authenticate_sync_key(
             vec![Arg::Blob(uuid_blob(user_id))],
         )
         .await
-        .map_err(|_| svc.reject_sync_key(headers, &remote, "user disabled or missing"))?;
+        .map_err(|_| svc.reject_sync_key(headers, remote, "user disabled or missing"))?;
     let user = match user {
         Some(u) => u,
-        None => return Err(svc.reject_sync_key(headers, &remote, "user disabled or missing")),
+        None => return Err(svc.reject_sync_key(headers, remote, "user disabled or missing")),
     };
     if col_str(&user, "status") != STATUS_ACTIVE {
-        return Err(svc.reject_sync_key(headers, &remote, "user disabled or missing"));
+        return Err(svc.reject_sync_key(headers, remote, "user disabled or missing"));
     }
 
     // Best-effort usage bookkeeping; auth already succeeded.
@@ -2527,11 +2501,16 @@ async fn handle_local_events(State(state): State<SharedState>) -> Response {
 
 /// Host-side peer event stream. Sends the current outbox cursor immediately
 /// and again whenever the outbox gains entries.
-async fn handle_peer_events(State(state): State<SharedState>, headers: HeaderMap) -> ApiResult {
+async fn handle_peer_events(
+    State(state): State<SharedState>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
+) -> ApiResult {
     if !state.cfg.sync.enabled {
         return Err(ApiError::not_found("not found"));
     }
-    let identity = authenticate_sync_key(&state.sync, &headers).await?;
+    let remote = rate_limit_key(&state.cfg, peer_ip(peer.as_ref()), &headers);
+    let identity = authenticate_sync_key(&state.sync, &headers, &remote).await?;
     crate::log_event!(
         Info,
         "sync events connected",
@@ -2567,13 +2546,15 @@ async fn handle_peer_events(State(state): State<SharedState>, headers: HeaderMap
 
 async fn handle_push(
     State(state): State<SharedState>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> ApiResult {
     if !state.cfg.sync.enabled {
         return Err(ApiError::not_found("not found"));
     }
-    let identity = authenticate_sync_key(&state.sync, &headers).await?;
+    let remote = rate_limit_key(&state.cfg, peer_ip(peer.as_ref()), &headers);
+    let identity = authenticate_sync_key(&state.sync, &headers, &remote).await?;
     let req: PushRequest = parse_json_body(&body, 16 << 20)?;
     let changes_in = req.changes.len();
 
@@ -3054,11 +3035,6 @@ pub fn routes() -> Router<SharedState> {
     build_routes()
 }
 
-/// Alias for [`routes`].
-pub fn sync_routes() -> Router<SharedState> {
-    build_routes()
-}
-
 fn build_routes() -> Router<SharedState> {
     Router::new()
         .route("/api/events/changes", get(handle_local_events))
@@ -3077,4 +3053,98 @@ fn build_routes() -> Router<SharedState> {
         .route("/api/sync/push", post(handle_push))
         .route("/api/sync/events", get(handle_peer_events))
         .layer(DefaultBodyLimit::max(32 * 1024 * 1024))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redacts_embedded_url_credentials() {
+        let cases = [
+            (
+                "request failed for https://user:secret@host.example/api: timeout",
+                "secret",
+            ),
+            (
+                "https://a:b@one.example/x and https://c:d@two.example/y",
+                "b@one.example",
+            ),
+            ("no urls here", "nothing"),
+        ];
+        for (msg, secret) in cases {
+            let redacted = redact_url_password(msg);
+            assert!(!redacted.contains(secret), "{msg:?} => {redacted:?}");
+            assert!(!redacted.contains(":secret@"));
+            assert!(!redacted.contains(":b@"));
+            assert!(!redacted.contains(":d@"));
+            if msg.contains("host.example") {
+                assert!(redacted.contains("https://***@host.example/api"));
+            }
+            if msg.contains("one.example") {
+                assert!(redacted.contains("https://***@one.example/x"));
+                assert!(redacted.contains("https://***@two.example/y"));
+            }
+        }
+    }
+
+    #[test]
+    fn clamps_future_timestamps_only() {
+        let now = Utc::now();
+        let past = now - ChronoDuration::seconds(3600);
+        assert_eq!(clamp_future_timestamp(&past), past);
+        assert_eq!(clamp_future_timestamp(&now), now);
+        let clamped = clamp_future_timestamp(&(now + ChronoDuration::days(365)));
+        assert!(clamped <= Utc::now() + ChronoDuration::seconds(2));
+        assert!(clamped >= now + ChronoDuration::seconds(1));
+    }
+
+    #[test]
+    fn go_bool_and_blank_body_match_go_semantics() {
+        for truthy in ["1", "t", "T", "TRUE", "true", "True"] {
+            assert!(parse_go_bool(truthy), "{truthy}");
+        }
+        for falsy in ["", "0", "f", "false", "False", "yes", " true"] {
+            assert!(!parse_go_bool(falsy), "{falsy}");
+        }
+        assert!(is_blank_body(b""));
+        assert!(is_blank_body(b" \t\r\n"));
+        assert!(!is_blank_body(b" {} "));
+    }
+
+    #[test]
+    fn sync_rate_limit_ignores_untrusted_forwarded_headers() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-for", "198.51.100.7".parse().unwrap());
+        headers.insert("x-real-ip", "198.51.100.8".parse().unwrap());
+        let peer: IpAddr = "203.0.113.9".parse().unwrap();
+        let untrusted = crate::config::Config::default();
+        assert_eq!(rate_limit_key(&untrusted, peer, &headers), "203.0.113.9");
+
+        let trusted = crate::config::Config {
+            trusted_proxies: vec!["10.0.0.0/8".parse().unwrap()],
+            ..crate::config::Config::default()
+        };
+        let proxy: IpAddr = "10.1.2.3".parse().unwrap();
+        assert_eq!(rate_limit_key(&trusted, proxy, &headers), "198.51.100.7");
+        assert_eq!(rate_limit_key(&trusted, peer, &headers), "203.0.113.9");
+    }
+
+    #[test]
+    fn sync_key_expiry_validates_ranges_and_future_dates() {
+        let now = Utc::now();
+        assert!(sync_key_expiry(now, Some(1), None).unwrap().is_some());
+        assert!(sync_key_expiry(now, Some(3650), None).unwrap().is_some());
+        for bad in [0, -1, 3651] {
+            assert!(sync_key_expiry(now, Some(bad), None).is_err(), "{bad}");
+        }
+        let future =
+            (now + ChronoDuration::minutes(5)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        assert!(sync_key_expiry(now, None, Some(&future)).unwrap().is_some());
+        let past =
+            (now - ChronoDuration::minutes(5)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        assert!(sync_key_expiry(now, None, Some(&past)).is_err());
+        assert!(sync_key_expiry(now, None, Some("not a timestamp")).is_err());
+        assert!(sync_key_expiry(now, None, Some("  ")).unwrap().is_none());
+    }
 }
