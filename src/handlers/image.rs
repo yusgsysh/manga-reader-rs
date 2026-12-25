@@ -38,6 +38,8 @@ pub struct ImageResult {
 }
 
 static IMAGE_GROUP: FlightMap<ImageResult> = LazyLock::new(|| Mutex::new(HashMap::new()));
+static LIVE_THUMBNAIL_GROUP: FlightMap<(Vec<u8>, String)> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 fn query_url(params: &HashMap<String, String>) -> String {
     params.get("url").cloned().unwrap_or_default()
@@ -120,11 +122,18 @@ pub async fn handle_thumbnail_live_inner(
     }
     crate::exhentai::validate_thumbnail_url(&raw_url).map_err(ApiError::bad_request)?;
     let session = upstream_session(state, user_id).await?;
-    let (data, content_type) =
-        tokio::time::timeout(PAGE_IMAGE_TIMEOUT, fetch_thumbnail(&session, &raw_url))
+    let flight_key = format!("{user_id}|live-thumb:{raw_url}");
+    let session_clone = session.clone();
+    let url = raw_url.clone();
+    let fetched = flight_run(&LIVE_THUMBNAIL_GROUP, flight_key, move || async move {
+        tokio::time::timeout(PAGE_IMAGE_TIMEOUT, fetch_thumbnail(&session_clone, &url))
             .await
-            .map_err(|_| ApiError::bad_gateway("download thumbnail failed: request timed out"))?
-            .map_err(|e| ApiError::bad_gateway(format!("download thumbnail failed: {e}")))?;
+            .map_err(|_| "request timed out".to_string())?
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| ApiError::bad_gateway(format!("download thumbnail failed: {e}")))?;
+    let (data, content_type) = (*fetched).clone();
     let mut resp = Response::new(Body::from(data));
     *resp.status_mut() = StatusCode::OK;
     if let Ok(v) = HeaderValue::from_str(&content_type) {

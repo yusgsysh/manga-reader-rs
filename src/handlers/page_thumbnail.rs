@@ -559,7 +559,8 @@ async fn resolve_live_rect(
         return Ok((req.sprite_url.clone(), req.rect, true));
     }
     let url = gallery_url(session, req.gallery_id, &req.token);
-    let (thumb, found) = crate::exhentai::scrape_gallery_page_thumb(session, &url, req.index)
+    let (thumb, found) =
+        crate::exhentai::scrape_gallery_page_thumb_cached(session, &url, req.index)
         .await
         .map_err(|e| ApiError::bad_gateway(format!("resolve page thumbnail failed: {e}")))?;
     if !found {

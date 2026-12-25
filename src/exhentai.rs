@@ -1366,10 +1366,41 @@ pub async fn scrape_gallery_page_thumb(
     gallery_url: &str,
     index: i64,
 ) -> Result<(GalleryPageThumb, bool), ExError> {
+    scrape_gallery_page_thumb_mode(session, gallery_url, index, false).await
+}
+
+/// Cached variant used by the online thumbnail endpoint so cells sharing a
+/// gallery page reuse the short-lived fetch-cache entry and singleflight.
+pub async fn scrape_gallery_page_thumb_cached(
+    session: &UserSession,
+    gallery_url: &str,
+    index: i64,
+) -> Result<(GalleryPageThumb, bool), ExError> {
+    scrape_gallery_page_thumb_mode(session, gallery_url, index, true).await
+}
+
+async fn fetch_pages_for_thumb(
+    session: &UserSession,
+    gallery_url: &str,
+    use_cache: bool,
+) -> Result<GalleryPages, ExError> {
+    if use_cache {
+        fetch_gallery_pages(session, gallery_url).await
+    } else {
+        get_gallery_pages_direct(session, gallery_url).await
+    }
+}
+
+async fn scrape_gallery_page_thumb_mode(
+    session: &UserSession,
+    gallery_url: &str,
+    index: i64,
+    use_cache: bool,
+) -> Result<(GalleryPageThumb, bool), ExError> {
     if index < 0 {
         return Ok((GalleryPageThumb::default(), false));
     }
-    let first = get_gallery_pages_direct(session, gallery_url).await?;
+    let first = fetch_pages_for_thumb(session, gallery_url, use_cache).await?;
     if first.total > 0 && index >= first.total {
         return Ok((GalleryPageThumb::default(), false));
     }
@@ -1389,7 +1420,7 @@ pub async fn scrape_gallery_page_thumb(
     let mut u = Url::parse(gallery_url)
         .map_err(|_| ExError::RequestFailed("invalid gallery URL".to_string()))?;
     u.set_query(Some(&format!("p={}", index / per_page)));
-    let batch = get_gallery_pages_direct(session, u.as_str()).await?;
+    let batch = fetch_pages_for_thumb(session, u.as_str(), use_cache).await?;
     let idx = (index % per_page) as usize;
     if let Some(thumb) = batch.thumbnails.get(idx) {
         if !thumb.sprite_url.is_empty() {
@@ -1972,12 +2003,18 @@ pub async fn fetch_page_image_url(
     session: &UserSession,
     page_url: &str,
 ) -> Result<(String, String), ExError> {
-    let call_url = page_url.to_string();
-    let image = sdk_do(session, page_url, "page image", move |client| {
-        client.get_image(&call_url)
+    let key = fetch_key(session, "IMAGEURL", page_url);
+    let session = session.clone();
+    let page_url = page_url.to_string();
+    fetch_once(key, move || async move {
+        let call_url = page_url.clone();
+        let image = sdk_do(&session, &page_url, "page image", move |client| {
+            client.get_image(&call_url)
+        })
+        .await?;
+        Ok((image.image_url, image.nl_fallback_url))
     })
-    .await?;
-    Ok((image.image_url, image.nl_fallback_url))
+    .await
 }
 
 /// Opens an upstream image response, following validated redirects and
