@@ -1374,10 +1374,7 @@ fn image_cache_control_headers_are_always_private() {
         assert!(!header.contains("public"), "{header}");
         assert!(!header.contains("s-maxage"), "{header}");
     }
-    assert_eq!(
-        IMMUTABLE_CACHE_CONTROL,
-        "private, max-age=86400, immutable"
-    );
+    assert_eq!(IMMUTABLE_CACHE_CONTROL, "private, max-age=86400, immutable");
     assert_eq!(LIVE_IMAGE_CACHE_CONTROL, "private, max-age=3600");
     assert_eq!(THUMBNAIL_CACHE_CONTROL, "private, max-age=3600");
 }

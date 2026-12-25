@@ -561,8 +561,8 @@ async fn resolve_live_rect(
     let url = gallery_url(session, req.gallery_id, &req.token);
     let (thumb, found) =
         crate::exhentai::scrape_gallery_page_thumb_cached(session, &url, req.index)
-        .await
-        .map_err(|e| ApiError::bad_gateway(format!("resolve page thumbnail failed: {e}")))?;
+            .await
+            .map_err(|e| ApiError::bad_gateway(format!("resolve page thumbnail failed: {e}")))?;
     if !found {
         return Err(ApiError::not_found("page thumbnail not found"));
     }
