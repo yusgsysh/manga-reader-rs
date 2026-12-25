@@ -259,6 +259,8 @@ static CROP_GROUP: FlightMap<Vec<u8>> = LazyLock::new(|| AsyncMutex::new(StdHash
 static SPRITE_GROUP: FlightMap<Vec<u8>> = LazyLock::new(|| AsyncMutex::new(StdHashMap::new()));
 static DECODE_GROUP: FlightMap<DecodedSprite> =
     LazyLock::new(|| AsyncMutex::new(StdHashMap::new()));
+static LIVE_SPRITE_GROUP: FlightMap<DecodedSprite> =
+    LazyLock::new(|| AsyncMutex::new(StdHashMap::new()));
 
 #[derive(Debug, Clone)]
 pub struct DecodedSprite {
@@ -317,13 +319,11 @@ async fn decode_sprite_shared(
     Ok(result.sprite.clone())
 }
 
-async fn crop_sprite_rgba(
+async fn crop_decoded_sprite(
     state: &SharedState,
-    sprite_url: &str,
-    sprite_bytes: &[u8],
+    shared: Arc<CachedSprite>,
     rect: CropRect,
 ) -> Result<Vec<u8>, String> {
-    let shared = decode_sprite_shared(state, sprite_url, sprite_bytes).await?;
     let codec = state.webp.clone();
     tokio::task::spawn_blocking(move || {
         let crop = crate::imageproc::crop_and_trim(
@@ -344,6 +344,50 @@ async fn crop_sprite_rgba(
     })
     .await
     .map_err(|e| format!("crop task failed: {e}"))?
+}
+
+async fn crop_sprite_rgba(
+    state: &SharedState,
+    sprite_url: &str,
+    sprite_bytes: &[u8],
+    rect: CropRect,
+) -> Result<Vec<u8>, String> {
+    let shared = decode_sprite_shared(state, sprite_url, sprite_bytes).await?;
+    crop_decoded_sprite(state, shared, rect).await
+}
+
+/// Returns the decoded sprite for the online crop path.
+///
+/// The decoded-sprite LRU is checked before any upstream request, and all
+/// cells of the same sprite share a single fetch + decode flight keyed by the
+/// caller's user id (the fetch uses that user's upstream cookie).
+async fn resolve_live_sprite(
+    state: &SharedState,
+    user_id: Uuid,
+    session: &UserSession,
+    sprite_url: &str,
+) -> Result<Arc<CachedSprite>, String> {
+    if let Some(shared) = state.decoded_sprites.get(sprite_url) {
+        return Ok(shared);
+    }
+    let flight_key = format!("{user_id}|live-sprite:{sprite_url}");
+    let state_clone = state.clone();
+    let session = session.clone();
+    let url = sprite_url.to_string();
+    let result = flight_run(&LIVE_SPRITE_GROUP, flight_key, move || async move {
+        if let Some(shared) = state_clone.decoded_sprites.get(&url) {
+            return Ok(DecodedSprite { sprite: shared });
+        }
+        let (bytes, _ct) =
+            tokio::time::timeout(Duration::from_secs(60), fetch_thumbnail(&session, &url))
+                .await
+                .map_err(|_| "sprite fetch timed out".to_string())?
+                .map_err(|e| e.to_string())?;
+        let sprite = decode_sprite_shared(&state_clone, &url, &bytes).await?;
+        Ok(DecodedSprite { sprite })
+    })
+    .await?;
+    Ok(result.sprite.clone())
 }
 
 async fn load_or_fetch_sprite(
@@ -494,10 +538,8 @@ async fn crop_live(
     let url = sprite_url.to_string();
     flight_run(&PAGE_THUMB_LIVE_GROUP, flight_key, move || async move {
         let result = tokio::time::timeout(Duration::from_secs(60), async {
-            let (sprite, _ct) = fetch_thumbnail(&session, &url)
-                .await
-                .map_err(|e| e.to_string())?;
-            crop_sprite_rgba(&state_clone, &url, &sprite, rect).await
+            let shared = resolve_live_sprite(&state_clone, user_id, &session, &url).await?;
+            crop_decoded_sprite(&state_clone, shared, rect).await
         })
         .await
         .map_err(|_| "crop request timed out".to_string())??;
