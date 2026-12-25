@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { pageThumbnailUrl } from "../../lib/image";
 import { loadThumbnails, THUMBNAIL_CONCURRENCY } from "../../lib/thumbnails";
 
@@ -184,7 +184,25 @@ function PageThumb({
   );
 }
 
-const READER_PAGE_WINDOW = 100;
+// Pages are appended/prepended in chunks as the list scrolls, so a long
+// gallery never mounts every tile at once up front and has no page controls.
+const READER_PAGE_CHUNK = 100;
+// Load the next chunk before the user hits the very edge of the scroll box.
+const READER_PAGE_LOAD_THRESHOLD = 240;
+
+interface PageRange {
+  start: number;
+  end: number;
+}
+
+function initialPageRange(total: number, currentPage: number): PageRange {
+  if (total <= READER_PAGE_CHUNK) return { start: 0, end: Math.max(0, total) };
+  const current = Math.max(0, Math.min(currentPage, total - 1));
+  const chunkStart =
+    Math.floor(current / READER_PAGE_CHUNK) * READER_PAGE_CHUNK;
+  const start = Math.min(chunkStart, total - READER_PAGE_CHUNK);
+  return { start, end: Math.min(total, start + READER_PAGE_CHUNK) };
+}
 
 export function ReaderPageList({
   id,
@@ -194,20 +212,20 @@ export function ReaderPageList({
   onGoToPage,
 }: ReaderPageListProps) {
   const listRef = useRef<HTMLDivElement>(null);
-  // Bound the DOM for very long galleries: render one 100-page window at a
-  // time instead of every page button at once. The window starts at the chunk
-  // containing the current page and can be moved in either direction.
-  const [windowStart, setWindowStart] = useState(() => {
-    if (total <= READER_PAGE_WINDOW) return 0;
-    const current = Math.max(0, Math.min(currentPage, total - 1));
-    const start = Math.floor(current / READER_PAGE_WINDOW) * READER_PAGE_WINDOW;
-    return Math.min(start, Math.max(0, total - READER_PAGE_WINDOW));
-  });
-  const windowEnd = Math.min(total, windowStart + READER_PAGE_WINDOW);
-  const pages = Array.from(
-    { length: Math.max(0, windowEnd - windowStart) },
-    (_, index) => windowStart + index,
+  // Start with the chunk containing the current page; scrolling toward either
+  // end grows the rendered range by another chunk.
+  const [range, setRange] = useState<PageRange>(() =>
+    initialPageRange(total, currentPage),
   );
+  const start = Math.min(range.start, total);
+  const end = Math.min(range.end, total);
+  const pages = Array.from(
+    { length: Math.max(0, end - start) },
+    (_, index) => start + index,
+  );
+
+  const prependAnchorRef = useRef<number | null>(null);
+  const previousStartRef = useRef(start);
 
   // The top-bar page list is a user-opened view of the rendered page window,
   // so its index-addressed thumbnails load through their own concurrency-limited queue.
@@ -215,10 +233,9 @@ export function ReaderPageList({
     const el = listRef.current;
     if (!el) return;
     return loadThumbnails(el, { concurrency: THUMBNAIL_CONCURRENCY });
-  }, [windowStart, total]);
+  }, [id, token]);
 
-  // Centre the current page when the list opens or its chunk changes so deep
-  // progress is visible.
+  // Centre the current page when the list opens so deep progress is visible.
   useEffect(() => {
     const container = listRef.current;
     const active =
@@ -231,57 +248,66 @@ export function ReaderPageList({
     const target =
       active.offsetTop - container.clientHeight / 2 + active.offsetHeight / 2;
     container.scrollTop = Math.max(0, target);
-  }, [windowStart]);
+  }, []);
+
+  // Prepending earlier pages must not move the tiles the user is looking at.
+  useLayoutEffect(() => {
+    const container = listRef.current;
+    const anchor = prependAnchorRef.current;
+    prependAnchorRef.current = null;
+    if (
+      container &&
+      anchor !== null &&
+      start < previousStartRef.current
+    ) {
+      const growth = container.scrollHeight - anchor;
+      if (growth > 0) container.scrollTop += growth;
+    }
+    previousStartRef.current = start;
+  }, [start]);
+
+  const handleScroll = () => {
+    const container = listRef.current;
+    if (!container) return;
+
+    if (container.scrollTop <= READER_PAGE_LOAD_THRESHOLD && start > 0) {
+      prependAnchorRef.current = container.scrollHeight;
+      setRange((prev) => ({
+        ...prev,
+        start: Math.max(0, prev.start - READER_PAGE_CHUNK),
+      }));
+    }
+
+    const remaining =
+      container.scrollHeight - container.scrollTop - container.clientHeight;
+    if (remaining <= READER_PAGE_LOAD_THRESHOLD && end < total) {
+      setRange((prev) => {
+        const prevEnd = Math.min(prev.end, total);
+        if (prevEnd >= total) return prev;
+        return {
+          ...prev,
+          end: Math.min(total, prevEnd + READER_PAGE_CHUNK),
+        };
+      });
+    }
+  };
 
   return (
-    <div className="space-y-2">
-      {total > READER_PAGE_WINDOW && (
-        <div className="flex items-center justify-between gap-2 text-xs text-kumo-subtle">
-          <button
-            type="button"
-            disabled={windowStart === 0}
-            onClick={() =>
-              setWindowStart(Math.max(0, windowStart - READER_PAGE_WINDOW))
-            }
-            className="min-h-8 rounded-lg px-2.5 text-kumo-default transition-colors hover:bg-kumo-tint disabled:pointer-events-none disabled:opacity-40"
-          >
-            上一组
-          </button>
-          <span className="tnum">
-            {windowStart + 1}–{windowEnd} / {total}
-          </span>
-          <button
-            type="button"
-            disabled={windowEnd >= total}
-            onClick={() =>
-              setWindowStart(
-                Math.min(
-                  Math.max(0, total - READER_PAGE_WINDOW),
-                  windowStart + READER_PAGE_WINDOW,
-                ),
-              )
-            }
-            className="min-h-8 rounded-lg px-2.5 text-kumo-default transition-colors hover:bg-kumo-tint disabled:pointer-events-none disabled:opacity-40"
-          >
-            下一组
-          </button>
-        </div>
-      )}
-      <div
-        ref={listRef}
-        className="reader-page-list relative grid max-h-[60vh] grid-cols-4 gap-2.5 overflow-y-auto overscroll-contain pr-1 sm:grid-cols-5"
-      >
-        {pages.map((index) => (
-          <PageThumb
-            key={index}
-            id={id}
-            token={token}
-            index={index}
-            active={index === currentPage}
-            onSelect={onGoToPage}
-          />
-        ))}
-      </div>
+    <div
+      ref={listRef}
+      onScroll={handleScroll}
+      className="reader-page-list relative grid max-h-[60vh] grid-cols-4 gap-2.5 overflow-y-auto overscroll-contain pr-1 sm:grid-cols-5"
+    >
+      {pages.map((index) => (
+        <PageThumb
+          key={index}
+          id={id}
+          token={token}
+          index={index}
+          active={index === currentPage}
+          onSelect={onGoToPage}
+        />
+      ))}
     </div>
   );
 }

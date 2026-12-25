@@ -40,8 +40,8 @@ describe("ReaderPageList", () => {
     }
   });
 
-  it("bounds very long page lists to a movable window", () => {
-    const { container, getByText, getByRole } = render(
+  it("loads more pages as the list scrolls instead of paging in windows", () => {
+    const { container, queryByText } = render(
       <ReaderPageList
         id={1}
         token="tok"
@@ -50,16 +50,76 @@ describe("ReaderPageList", () => {
         onGoToPage={() => {}}
       />,
     );
-    expect(container.querySelectorAll(".reader-page-list-item")).toHaveLength(
-      100,
-    );
-    expect(getByText("1–100 / 250")).toBeTruthy();
+    const list = container.querySelector<HTMLElement>(".reader-page-list")!;
+    Object.defineProperty(list, "clientHeight", {
+      configurable: true,
+      value: 500,
+    });
+    Object.defineProperty(list, "scrollHeight", {
+      configurable: true,
+      value: 1000,
+    });
 
-    fireEvent.click(getByText("下一组"));
     expect(container.querySelectorAll(".reader-page-list-item")).toHaveLength(
       100,
     );
-    expect(getByText("101–200 / 250")).toBeTruthy();
-    expect(getByRole("button", { name: "第 101 页" })).toBeTruthy();
+    expect(queryByText("上一组")).toBeNull();
+    expect(queryByText("下一组")).toBeNull();
+
+    list.scrollTop = 600;
+    fireEvent.scroll(list);
+    expect(container.querySelectorAll(".reader-page-list-item")).toHaveLength(
+      200,
+    );
+
+    list.scrollTop = 600;
+    fireEvent.scroll(list);
+    expect(container.querySelectorAll(".reader-page-list-item")).toHaveLength(
+      250,
+    );
+  });
+
+  it("starts around a deep current page and prepends earlier pages on scroll up", () => {
+    const { container, getByRole, queryByRole } = render(
+      <ReaderPageList
+        id={1}
+        token="tok"
+        total={250}
+        currentPage={220}
+        onGoToPage={() => {}}
+      />,
+    );
+    const list = container.querySelector<HTMLElement>(".reader-page-list")!;
+    Object.defineProperty(list, "clientHeight", {
+      configurable: true,
+      value: 500,
+    });
+    Object.defineProperty(list, "scrollHeight", {
+      configurable: true,
+      get: () =>
+        list.querySelectorAll(".reader-page-list-item").length * 10,
+    });
+
+    expect(container.querySelectorAll(".reader-page-list-item")).toHaveLength(
+      100,
+    );
+    expect(getByRole("button", { name: "第 151 页" })).toBeTruthy();
+    expect(queryByRole("button", { name: "第 51 页" })).toBeNull();
+
+    list.scrollTop = 0;
+    fireEvent.scroll(list);
+    expect(container.querySelectorAll(".reader-page-list-item")).toHaveLength(
+      200,
+    );
+    expect(getByRole("button", { name: "第 51 页" })).toBeTruthy();
+    // Scroll anchoring keeps the view on the pages that were already mounted.
+    expect(list.scrollTop).toBe(1000);
+
+    list.scrollTop = 0;
+    fireEvent.scroll(list);
+    expect(container.querySelectorAll(".reader-page-list-item")).toHaveLength(
+      250,
+    );
+    expect(getByRole("button", { name: "第 1 页" })).toBeTruthy();
   });
 });
