@@ -477,6 +477,7 @@ export function ReaderPage() {
             streamEnded={stripStreamEnded}
             initialPage={readerPage}
             dark={isDark}
+            overlayVisible={overlayVisible}
             onPageChange={handlePageChange}
             onOverlayChange={handleOverlayChange}
           />

@@ -401,22 +401,6 @@ export function ReaderToolbar({
               )}
             </div>
 
-            <div>
-              <div className="flex items-center justify-between gap-3">
-                <span className="text-sm font-medium text-kumo-default">
-                  开始阅读时自动全屏
-                </span>
-                <ToggleSwitch
-                  label="开始阅读时自动全屏"
-                  checked={autoFullscreenOnStart}
-                  onCheckedChange={setAutoFullscreenOnStart}
-                />
-              </div>
-              <p className="mt-1 text-xs leading-relaxed text-kumo-subtle">
-                从画廊点「开始阅读」时直接进入全屏；浏览器不允许时至少占满窗口。
-              </p>
-            </div>
-
             {!isVertical && (
               <>
                 <div>
@@ -454,7 +438,22 @@ export function ReaderToolbar({
                     ]}
                   />
                 </div>
+              </>
+            )}
 
+            <div className="flex items-center justify-between gap-3">
+              <span className="text-sm font-medium text-kumo-default">
+                自动全屏
+              </span>
+              <ToggleSwitch
+                label="自动全屏"
+                checked={autoFullscreenOnStart}
+                onCheckedChange={setAutoFullscreenOnStart}
+              />
+            </div>
+
+            {!isVertical && (
+              <>
                 <div className="flex items-center justify-between gap-3">
                   <span className="text-sm font-medium text-kumo-default">
                     显示封面页

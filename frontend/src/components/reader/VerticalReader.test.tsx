@@ -41,6 +41,7 @@ function renderReader(
     initialPage?: number;
     pageUrls?: ReadonlyMap<number, string>;
     streamEnded?: boolean;
+    overlayVisible?: boolean;
   } = {},
 ) {
   const onPageChange = vi.fn();
@@ -55,6 +56,7 @@ function renderReader(
       streamEnded={overrides.streamEnded ?? true}
       initialPage={overrides.initialPage ?? 0}
       dark={false}
+      overlayVisible={overrides.overlayVisible ?? false}
       onPageChange={onPageChange}
       onOverlayChange={onOverlayChange}
     />,
@@ -62,7 +64,14 @@ function renderReader(
   const container = view.container.querySelector<HTMLElement>(
     ".reader-strip",
   )!;
-  return { ...view, ref, container, onPageChange, onOverlayChange };
+  return {
+    ...view,
+    root: view.container,
+    ref,
+    container,
+    onPageChange,
+    onOverlayChange,
+  };
 }
 
 function mountedImagePages(container: HTMLElement): number[] {
@@ -179,5 +188,56 @@ describe("VerticalReader", () => {
       ref.current?.setOverlayVisible(false);
     });
     expect(onOverlayChange).toHaveBeenLastCalledWith({ visible: false });
+  });
+
+  it("toggles the overlay on click but not when clicking the dock or buttons", () => {
+    const visible = renderReader({ overlayVisible: true });
+    visible.onOverlayChange.mockClear();
+
+    const page = visible.container.querySelector<HTMLElement>(
+      '[data-strip-page="0"]',
+    )!;
+    fireEvent.click(page);
+    expect(visible.onOverlayChange).toHaveBeenCalledWith({ visible: false });
+
+    cleanup();
+
+    const hidden = renderReader({ overlayVisible: false });
+    hidden.onOverlayChange.mockClear();
+    fireEvent.click(
+      hidden.container.querySelector<HTMLElement>('[data-strip-page="0"]')!,
+    );
+    expect(hidden.onOverlayChange).toHaveBeenCalledWith({ visible: true });
+
+    hidden.onOverlayChange.mockClear();
+    fireEvent.click(
+      hidden.root.querySelector<HTMLElement>(".comimi-controls-bg")!,
+    );
+    expect(hidden.onOverlayChange).not.toHaveBeenCalled();
+  });
+
+  it("shows the progress dock and seeks by page", () => {
+    const { container, root, onPageChange } = renderReader({
+      overlayVisible: true,
+    });
+    const dock = root.querySelector<HTMLElement>(".reader-dock")!;
+    expect(dock.getAttribute("data-overlay")).toBe("true");
+    expect(root.querySelector(".comimi-seek-current")?.textContent).toBe("1");
+    expect(root.querySelector(".comimi-seek-total")?.textContent).toContain(
+      "/ 5",
+    );
+
+    container.scrollTop = 3000;
+    fireEvent.scroll(container);
+    expect(root.querySelector(".comimi-seek-current")?.textContent).toBe("4");
+    expect(
+      dock.querySelector<HTMLElement>(".comimi-seek-fill")?.style.width,
+    ).toBe("75%");
+
+    const input = root.querySelector<HTMLInputElement>(".comimi-seek-input")!;
+    fireEvent.change(input, { target: { value: "1" } });
+    expect(container.scrollTop).toBe(1000);
+    expect(onPageChange).toHaveBeenLastCalledWith({ pageIndex: 1 });
+    expect(root.querySelector(".comimi-seek-current")?.textContent).toBe("2");
   });
 });

@@ -36,6 +36,7 @@ interface VerticalReaderProps {
   streamEnded: boolean;
   initialPage: number;
   dark: boolean;
+  overlayVisible: boolean;
   onPageChange: (event: { pageIndex: number }) => void;
   onOverlayChange: (event: { visible: boolean }) => void;
 }
@@ -63,6 +64,7 @@ export const VerticalReader = forwardRef<
     streamEnded,
     initialPage,
     dark,
+    overlayVisible,
     onPageChange,
     onOverlayChange,
   },
@@ -73,6 +75,7 @@ export const VerticalReader = forwardRef<
   const [initialPageIndex] = useState(() =>
     clampPageIndex(initialPage, total),
   );
+  const [displayedPage, setDisplayedPage] = useState(initialPageIndex);
   const lastReportedPageRef = useRef(initialPageIndex);
 
   const onPageChangeRef = useRef(onPageChange);
@@ -140,6 +143,19 @@ export const VerticalReader = forwardRef<
     [clearOverlayTimer, showOverlay],
   );
 
+  const toggleOverlay = useCallback(() => {
+    if (overlayVisible) {
+      clearOverlayTimer();
+      onOverlayChangeRef.current({ visible: false });
+      return;
+    }
+    showOverlay();
+  }, [clearOverlayTimer, overlayVisible, showOverlay]);
+
+  const handleActivity = useCallback(() => {
+    if (overlayVisible) scheduleOverlayHide();
+  }, [overlayVisible, scheduleOverlayHide]);
+
   useEffect(() => {
     onOverlayChangeRef.current({ visible: true });
     scheduleOverlayHide();
@@ -174,6 +190,7 @@ export const VerticalReader = forwardRef<
 
     if (currentPage !== lastReportedPageRef.current) {
       lastReportedPageRef.current = currentPage;
+      setDisplayedPage(currentPage);
       onPageChangeRef.current({ pageIndex: currentPage });
     }
 
@@ -203,6 +220,7 @@ export const VerticalReader = forwardRef<
       container.scrollTop = element.offsetTop;
       if (report) {
         lastReportedPageRef.current = page;
+        setDisplayedPage(page);
         onPageChangeRef.current({ pageIndex: page });
       }
       syncView();
@@ -306,9 +324,9 @@ export const VerticalReader = forwardRef<
   /* ---------------------------------------------------------------- */
 
   const handleScroll = useCallback(() => {
-    showOverlay();
+    handleActivity();
     syncView();
-  }, [showOverlay, syncView]);
+  }, [handleActivity, syncView]);
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
@@ -362,13 +380,13 @@ export const VerticalReader = forwardRef<
 
       event.preventDefault();
       container.scrollTop = nextScroll;
-      showOverlay();
+      handleActivity();
       syncView();
     };
 
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [showOverlay, syncView]);
+  }, [handleActivity, syncView]);
 
   useImperativeHandle(
     ref,
@@ -442,24 +460,80 @@ export const VerticalReader = forwardRef<
     );
   });
 
+  const progress = total <= 1 ? 0 : (displayedPage / (total - 1)) * 100;
+
   return (
     <div
-      ref={containerRef}
-      data-vertical-reader="true"
-      className={cn(
-        "reader-strip relative h-full w-full overflow-x-hidden overflow-y-auto overscroll-contain",
-        dark ? "bg-black" : "bg-white",
-      )}
-      onScroll={handleScroll}
-      onPointerMove={showOverlay}
-      onPointerDown={showOverlay}
-      onTouchStart={showOverlay}
+      className="relative h-full w-full"
+      onPointerMove={handleActivity}
+      onPointerDown={handleActivity}
+      onTouchStart={handleActivity}
+      onClick={(event) => {
+        const target = event.target;
+        if (
+          target instanceof Element &&
+          target.closest(
+            ".comimi-controls-dock, button, a, input, select, textarea, iframe, [role='button']",
+          )
+        ) {
+          return;
+        }
+        toggleOverlay();
+      }}
     >
       <div
-        ref={columnRef}
-        className="mx-auto flex w-full max-w-[860px] flex-col"
+        ref={containerRef}
+        data-vertical-reader="true"
+        className={cn(
+          "reader-strip relative h-full w-full overflow-x-hidden overflow-y-auto overscroll-contain",
+          dark ? "bg-black" : "bg-white",
+        )}
+        onScroll={handleScroll}
       >
-        {pages}
+        <div
+          ref={columnRef}
+          className="mx-auto flex w-full max-w-[860px] flex-col"
+        >
+          {pages}
+        </div>
+      </div>
+
+      <div
+        className="comimi-controls-dock reader-dock"
+        data-overlay={String(overlayVisible)}
+        data-autoplay="false"
+      >
+        <div className="comimi-controls-bg" />
+        <div className="comimi-seek">
+          <div className="comimi-seek-text">
+            <span className="comimi-seek-current">{displayedPage + 1}</span>
+            <span className="comimi-seek-total">
+              {" "}
+              / {Math.max(1, total)}
+            </span>
+          </div>
+          <div className="comimi-seek-bar" data-direction="ltr">
+            <div className="comimi-seek-track">
+              <div
+                className="comimi-seek-fill"
+                style={{ width: `${progress}%` }}
+              />
+            </div>
+            <input
+              className="comimi-seek-input"
+              data-direction="ltr"
+              type="range"
+              min={0}
+              max={Math.max(0, total - 1)}
+              step={1}
+              value={displayedPage}
+              aria-label="Seek bar"
+              onChange={(event) =>
+                scrollToPage(Number(event.currentTarget.value), true)
+              }
+            />
+          </div>
+        </div>
       </div>
     </div>
   );

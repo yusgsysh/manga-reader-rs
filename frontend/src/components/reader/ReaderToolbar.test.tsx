@@ -177,4 +177,17 @@ describe("ReaderToolbar reading mode", () => {
     expect(screen.queryByText("翻页模式")).toBeNull();
     expect(screen.getByText(/纵向无缝连续滚动/)).toBeTruthy();
   });
+
+  it("shows the renamed auto-fullscreen switch directly above the cover page switch", () => {
+    renderToolbar();
+    fireEvent.click(screen.getByRole("button", { name: "阅读设置" }));
+    const autoFullscreen = screen.getByText("自动全屏");
+    const cover = screen.getByText("显示封面页");
+    expect(screen.queryByText("开始阅读时自动全屏")).toBeNull();
+    expect(screen.queryByText(/从画廊点/)).toBeNull();
+    expect(
+      autoFullscreen.compareDocumentPosition(cover) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+  });
 });

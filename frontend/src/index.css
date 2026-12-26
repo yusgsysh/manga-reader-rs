@@ -571,6 +571,202 @@ body {
 }
 
 /*
+ * Vertical reader progress dock: mirrors comimi's bottom controls dock so the
+ * strip mode shows the same page counter and draggable progress bar as paged
+ * mode, and slides with the same overlay visibility.
+ */
+.reader-shell .reader-dock {
+  box-sizing: border-box;
+  position: absolute;
+  bottom: 24px;
+  left: 24px;
+  right: 24px;
+  width: auto;
+  z-index: 4;
+  padding: 20px 24px;
+  pointer-events: auto;
+  transition:
+    transform 0.6s var(--reader-spring),
+    opacity 0.3s linear;
+}
+
+.reader-shell .reader-dock[data-overlay="false"] {
+  transform: translateY(35px);
+  opacity: 0;
+  pointer-events: none;
+  transition:
+    transform 0.3s var(--reader-spring),
+    opacity 0.15s linear;
+}
+
+.reader-shell .reader-dock .comimi-controls-bg {
+  position: absolute;
+  inset: 0;
+  border-radius: 20px;
+  background: var(--reader-glass);
+  box-shadow: var(--reader-shadow);
+  backdrop-filter: blur(5px);
+  transition:
+    inset 0.36s var(--reader-spring),
+    border-radius 0.36s var(--reader-spring);
+}
+
+@media (hover: hover) {
+  .reader-shell .reader-dock:hover > .comimi-controls-bg {
+    inset: -4px -4px 0 -4px;
+    border-radius: 20px;
+  }
+}
+
+.reader-shell .reader-dock .comimi-seek {
+  position: relative;
+  display: grid;
+  grid-template-columns: auto 1fr;
+  column-gap: 10px;
+  align-items: center;
+  margin-bottom: 0;
+}
+
+.reader-shell .reader-dock .comimi-seek-text {
+  display: grid;
+  grid-template-columns: repeat(2, auto);
+  justify-content: start;
+  align-items: end;
+  line-height: 14px;
+}
+
+.reader-shell .reader-dock .comimi-seek-current {
+  color: var(--text-color-kumo-default);
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.reader-shell .reader-dock .comimi-seek-total {
+  color: var(--text-color-kumo-subtle);
+  font-size: 12px;
+  font-weight: 400;
+  margin-left: 0.4em;
+}
+
+.reader-shell .reader-dock .comimi-seek-bar {
+  position: relative;
+  width: 100%;
+  height: 18px;
+}
+
+.reader-shell .reader-dock .comimi-seek-track {
+  position: absolute;
+  top: 50%;
+  left: 0;
+  right: 0;
+  height: 8px;
+  border-radius: 999px;
+  background: var(--color-kumo-recessed);
+  overflow: hidden;
+  transform: translateY(-50%);
+  transition: height 0.36s var(--reader-spring);
+}
+
+@media (hover: hover) {
+  .reader-shell .reader-dock .comimi-seek-bar:hover .comimi-seek-track {
+    height: 12px;
+  }
+}
+
+.reader-shell .reader-dock .comimi-seek-fill {
+  position: absolute;
+  top: 0;
+  left: 0;
+  height: 100%;
+  border-radius: 999px;
+  background: var(--text-color-kumo-subtle);
+}
+
+.reader-shell .reader-dock .comimi-seek-input {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  width: 100%;
+  height: 18px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  appearance: none;
+  -webkit-appearance: none;
+  cursor: pointer;
+  direction: ltr;
+}
+
+.reader-shell .reader-dock .comimi-seek-input::-webkit-slider-runnable-track {
+  height: 8px;
+  background: transparent;
+  border: 0;
+}
+
+.reader-shell .reader-dock .comimi-seek-input::-webkit-slider-thumb {
+  appearance: none;
+  -webkit-appearance: none;
+  width: 18px;
+  height: 18px;
+  margin-top: -5px;
+  border: 0;
+  border-radius: 50%;
+  background: var(--text-color-kumo-subtle);
+  box-shadow: none;
+  transition:
+    transform 0.36s var(--reader-spring),
+    background-color 0.2s ease-in-out;
+}
+
+.reader-shell .reader-dock .comimi-seek-input:hover::-webkit-slider-thumb {
+  transform: scale(1.15);
+}
+
+.reader-shell .reader-dock .comimi-seek-input::-moz-range-track {
+  height: 8px;
+  background: transparent;
+  border: 0;
+}
+
+.reader-shell .reader-dock .comimi-seek-input::-moz-range-thumb {
+  width: 18px;
+  height: 18px;
+  border: 0;
+  border-radius: 50%;
+  background: var(--text-color-kumo-subtle);
+  box-shadow: none;
+  transition:
+    transform 0.36s var(--reader-spring),
+    background-color 0.2s ease-in-out;
+}
+
+.reader-shell .reader-dock .comimi-seek-input:hover::-moz-range-thumb {
+  transform: scale(1.15);
+}
+
+.reader-shell .reader-dock .comimi-seek-input:focus-visible {
+  outline: none;
+}
+
+@media (max-width: 767px) {
+  .reader-shell .reader-dock {
+    bottom: 0;
+    left: 0;
+    right: 0;
+    padding: 20px 16px calc(20px + env(safe-area-inset-bottom, 0px));
+  }
+
+  .reader-shell .reader-dock .comimi-controls-bg {
+    border-radius: 20px 20px 0 0;
+  }
+
+  .reader-shell .reader-dock[data-overlay="false"] {
+    transform: translateY(100%);
+  }
+}
+
+/*
  * Page thumbnails: comimi frames them at a fixed 100/141 ratio with
  * `object-fit: contain` over a white panel background. When a page's crop is
  * not exactly that ratio this shows as a white border. Fill the frame instead.
