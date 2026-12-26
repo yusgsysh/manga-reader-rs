@@ -6,9 +6,13 @@
  * sync between the reader panel and the settings page.
  */
 
+import type { ReadingMode } from "./readerSettings";
+
 export interface ReaderPreferences {
   /** Enter the reader in fullscreen when it opens from a gallery. */
   autoFullscreenOnStart: boolean;
+  /** Remember the reading mode between sessions (paged / vertical strip). */
+  readingMode: ReadingMode;
 }
 
 export const READER_PREFERENCES_STORAGE_KEY =
@@ -18,12 +22,14 @@ const CHANGE_EVENT = "manga-reader:reader-preferences-change";
 
 export const DEFAULT_READER_PREFERENCES: ReaderPreferences = Object.freeze({
   autoFullscreenOnStart: false,
+  readingMode: "paged",
 });
 
 function normalize(value: unknown): ReaderPreferences {
   const raw = (value ?? {}) as Record<string, unknown>;
   return {
     autoFullscreenOnStart: raw.autoFullscreenOnStart === true,
+    readingMode: raw.readingMode === "vertical" ? "vertical" : "paged",
   };
 }
 

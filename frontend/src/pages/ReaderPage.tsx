@@ -35,8 +35,15 @@ import {
 import { ErrorState } from "../components/common/ErrorState";
 import { LoadingScreen } from "../components/common/LoadingScreen";
 import { ReaderToolbar } from "../components/reader/ReaderToolbar";
+import {
+  VerticalReader,
+  type VerticalReaderHandle,
+} from "../components/reader/VerticalReader";
 import { useDocumentTitle } from "../hooks/useDocumentTitle";
-import { getReaderPreferences } from "../domain/reader/readerPrefs";
+import {
+  getReaderPreferences,
+  updateReaderPreferences,
+} from "../domain/reader/readerPrefs";
 import {
   exitElementFullscreen,
   FULLSCREEN_CHANGE_EVENTS,
@@ -49,6 +56,7 @@ export function ReaderPage() {
   const [searchParams, setSearchParams] = useSearchParams();
   const { resolvedMode } = useTheme();
   const viewerRef = useRef<MangaViewerHandle>(null);
+  const stripRef = useRef<VerticalReaderHandle>(null);
   // The reader shell doubles as the native-fullscreen element: requesting it
   // (rather than `documentElement`) keeps the app top bar inside the fullscreen
   // subtree, so the exit button stays reachable on desktop.
@@ -78,9 +86,11 @@ export function ReaderPage() {
     () => getFullscreenElement() !== null,
   );
   const [viewerReady, setViewerReady] = useState(false);
-  const [readerSettings, setReaderSettings] = useState<ReaderSettings>(
-    DEFAULT_READER_SETTINGS,
-  );
+  const [readerSettings, setReaderSettings] = useState<ReaderSettings>(() => ({
+    ...DEFAULT_READER_SETTINGS,
+    readingMode: getReaderPreferences().readingMode,
+  }));
+  const isVertical = readerSettings.readingMode === "vertical";
   const [autoPageTurnEnabled, setAutoPageTurnEnabled] = useState(false);
   // Mirrors the active viewer's overlay state (the auto-hiding progress bar)
   // so the top bar can show and hide together with it.
@@ -185,6 +195,7 @@ export function ReaderPage() {
       const page = clampPageIndex(pageIndex, total);
       setNavigation({ page, navigated: true });
       viewerRef.current?.goToPage(page);
+      stripRef.current?.goToPage(page);
     },
     [total],
   );
@@ -195,26 +206,39 @@ export function ReaderPage() {
   const getCurrentPage = useCallback(() => readerPage, [readerPage]);
 
   const handleUpdateSettings = useCallback(
-    (patch: Partial<ViewerSettings>) => {
-      const next = mergeReaderSettings(readerSettings, {
-        readingDirection: patch.readingDirection ?? readerSettings.readingDirection,
-        pageTurnMode: patch.pageTurnMode ?? readerSettings.pageTurnMode,
-        hasCover: patch.hasCover ?? readerSettings.hasCover,
-        autoPageTurnIntervalMs:
-          patch.autoPageTurnIntervalMs ?? readerSettings.autoPageTurnIntervalMs,
-      });
-      setReaderSettings(next);
-      void viewerRef.current?.updateSettings(patch);
+    (patch: Partial<ReaderSettings>) => {
+      setReaderSettings((current) => mergeReaderSettings(current, patch));
+      if (patch.readingMode !== undefined) {
+        updateReaderPreferences({ readingMode: patch.readingMode });
+        if (patch.readingMode === "vertical") setAutoPageTurnEnabled(false);
+      }
+
+      // comimi only knows its own paged-viewer settings; the app-owned reading
+      // mode must not leak into its settings store.
+      const viewerPatch: Partial<ViewerSettings> = {};
+      if (patch.readingDirection !== undefined) {
+        viewerPatch.readingDirection = patch.readingDirection;
+      }
+      if (patch.pageTurnMode !== undefined) {
+        viewerPatch.pageTurnMode = patch.pageTurnMode;
+      }
+      if (patch.hasCover !== undefined) viewerPatch.hasCover = patch.hasCover;
+      if (patch.autoPageTurnIntervalMs !== undefined) {
+        viewerPatch.autoPageTurnIntervalMs = patch.autoPageTurnIntervalMs;
+      }
+      if (Object.keys(viewerPatch).length > 0) {
+        void viewerRef.current?.updateSettings(viewerPatch);
+      }
     },
-    [readerSettings],
+    [],
   );
 
   const handleSettingsChange = useCallback(
     ({ settings }: { settings: ViewerSettings }) => {
-      const next = pickReaderSettings(settings);
-      setReaderSettings((current) =>
-        sameReaderSettings(current, next) ? current : next,
-      );
+      setReaderSettings((current) => {
+        const next = pickReaderSettings(settings, current.readingMode);
+        return sameReaderSettings(current, next) ? current : next;
+      });
     },
     [],
   );
@@ -224,7 +248,9 @@ export function ReaderPage() {
   }, []);
 
   const handleSetOverlayVisible = useCallback((visible: boolean) => {
+    setOverlayVisible(visible);
     viewerRef.current?.setOverlayVisible(visible);
+    stripRef.current?.setOverlayVisible(visible);
   }, []);
 
   const handleReady = useCallback(() => {
@@ -343,6 +369,17 @@ export function ReaderPage() {
     [pageUrlStore],
   );
 
+  // Raw page URLs keyed by index for the vertical strip reader, rebuilt as the
+  // stream adds pages.
+  const stripPageUrls = useMemo(() => {
+    const urls = new Map<number, string>();
+    for (const page of pagesQuery.data?.pages ?? []) {
+      urls.set(page.index, page.page_url);
+    }
+    return urls;
+  }, [pagesQuery.data]);
+  const stripStreamEnded = !!pagesQuery.data && !pagesQuery.isFetching;
+
   // comimi is seeded from the shared reader settings so the top bar can drive
   // direction, page mode and autoplay without a second settings store.
   const comimiSettings = useMemo<Partial<ViewerSettings>>(
@@ -350,7 +387,10 @@ export function ReaderPage() {
       theme: isDark ? "dark" : "light",
       backgroundColor: isDark ? "black" : "white",
       layoutMode,
-      ...readerSettings,
+      readingDirection: readerSettings.readingDirection,
+      pageTurnMode: readerSettings.pageTurnMode,
+      hasCover: readerSettings.hasCover,
+      autoPageTurnIntervalMs: readerSettings.autoPageTurnIntervalMs,
     }),
     [isDark, layoutMode, readerSettings],
   );
@@ -427,26 +467,41 @@ export function ReaderPage() {
 
       {/* Reader：返回、全屏与阅读设置都在上方工具栏，comimi 不再渲染自己的菜单/设置面板 */}
       <div className="min-h-0 flex-1">
-        <MangaViewer
-          // Remount on gallery change so `initialPageIndex` applies to the new
-          // gallery (comimi only reads it when the viewer is created).
-          key={`${id}:${token ?? ""}`}
-          ref={viewerRef}
-          manga={manga!}
-          initialPageIndex={readerPage}
-          locale="zh-CN"
-          storage={{ enabled: false }}
-          settings={comimiSettings}
-          resolvePageSrc={resolvePageSrc}
-          onReady={handleReady}
-          onPageChange={handlePageChange}
-          onFullscreenRequest={toggleFullscreen}
-          onLayoutChange={handleLayoutChange}
-          onSettingsChange={handleSettingsChange}
-          onAutoPageTurnChange={handleAutoPageTurnChange}
-          onOverlayChange={handleOverlayChange}
-          className="h-full w-full"
-        />
+        {isVertical ? (
+          <VerticalReader
+            key={`${id}:${token ?? ""}`}
+            ref={stripRef}
+            title={gallery.title}
+            total={total}
+            pageUrls={stripPageUrls}
+            streamEnded={stripStreamEnded}
+            initialPage={readerPage}
+            dark={isDark}
+            onPageChange={handlePageChange}
+            onOverlayChange={handleOverlayChange}
+          />
+        ) : (
+          <MangaViewer
+            // Remount on gallery change so `initialPageIndex` applies to the new
+            // gallery (comimi only reads it when the viewer is created).
+            key={`${id}:${token ?? ""}`}
+            ref={viewerRef}
+            manga={manga!}
+            initialPageIndex={readerPage}
+            locale="zh-CN"
+            storage={{ enabled: false }}
+            settings={comimiSettings}
+            resolvePageSrc={resolvePageSrc}
+            onReady={handleReady}
+            onPageChange={handlePageChange}
+            onFullscreenRequest={toggleFullscreen}
+            onLayoutChange={handleLayoutChange}
+            onSettingsChange={handleSettingsChange}
+            onAutoPageTurnChange={handleAutoPageTurnChange}
+            onOverlayChange={handleOverlayChange}
+            className="h-full w-full"
+          />
+        )}
       </div>
     </div>
   );

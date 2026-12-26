@@ -65,6 +65,21 @@ describe("reader preferences", () => {
       [READER_PREFERENCES_STORAGE_KEY]: JSON.stringify({ other: 1 }),
     });
     expect(getReaderPreferences().autoFullscreenOnStart).toBe(false);
+    expect(getReaderPreferences().readingMode).toBe("paged");
+  });
+
+  it("persists the reading mode and normalizes unknown values", () => {
+    const storage: Record<string, string> = {};
+    installWindow(storage);
+
+    updateReaderPreferences({ readingMode: "vertical" });
+    expect(getReaderPreferences().readingMode).toBe("vertical");
+    expect(JSON.parse(storage[READER_PREFERENCES_STORAGE_KEY])).toMatchObject({
+      readingMode: "vertical",
+    });
+
+    updateReaderPreferences({ readingMode: "bogus" as never });
+    expect(getReaderPreferences().readingMode).toBe("paged");
   });
 
   it("notifies subscribers on update", () => {

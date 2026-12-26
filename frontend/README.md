@@ -54,7 +54,7 @@ in prose.
 
 ## comimi patches
 
-The reader uses `@yui540/comimi` with local patches (declared in
+The paged reader uses `@yui540/comimi` with local patches (declared in
 `package.json#patchedDependencies`, applied by `bun install`):
 
 1. Preloaded pages keep the loading mascot instead of flashing white.
@@ -65,6 +65,12 @@ The reader uses `@yui540/comimi` with local patches (declared in
 
 `@yui540/comimi-react` is patched to allow the `fullscreenRequest` event prop.
 The exact code lives in `patches/*.patch`.
+
+The 条漫 (vertical strip) reading mode is an app-owned reader
+(`src/components/reader/VerticalReader.tsx`): a seamless column that lazy-mounts
+only the pages around the viewport, resolves each page's aspect ratio as its
+image loads, and preserves the reading position when heights change. The mode
+choice lives in the reader settings panel and persists in reader preferences.
 
 Upgrade procedure:
 

@@ -18,7 +18,6 @@ import {
   X,
 } from "@phosphor-icons/react";
 import { Select, cn } from "@cloudflare/kumo";
-import type { ViewerSettings } from "@yui540/comimi-react";
 import type { ReaderSettings } from "../../domain/reader/readerSettings";
 import { useReaderPreferences } from "../../hooks/reader/useReaderPreferences";
 import { IconButton, ToggleSwitch } from "../ui";
@@ -44,7 +43,7 @@ interface ReaderToolbarProps {
   /** Show/hide the reader's control layer (top bar + progress dock). */
   onSetOverlayVisible: (visible: boolean) => void;
   onGoToPage: (pageIndex: number) => void;
-  onUpdateSettings: (patch: Partial<ViewerSettings>) => void;
+  onUpdateSettings: (patch: Partial<ReaderSettings>) => void;
 }
 
 function Segment({
@@ -200,6 +199,8 @@ export function ReaderToolbar({
   const [openPanel, setOpenPanel] = useState<ToolbarPanel | null>(null);
   const { autoFullscreenOnStart, setAutoFullscreenOnStart } =
     useReaderPreferences();
+  const readingMode = viewerSettings?.readingMode ?? "paged";
+  const isVertical = readingMode === "vertical";
 
   const closePanel = useCallback(() => setOpenPanel(null), []);
 
@@ -261,7 +262,7 @@ export function ReaderToolbar({
           break;
         case "c":
           claim();
-          if (!event.repeat) {
+          if (!event.repeat && !isVertical) {
             onUpdateSettings({
               pageTurnMode:
                 viewerSettings?.pageTurnMode === "spread" ? "single" : "spread",
@@ -289,6 +290,7 @@ export function ReaderToolbar({
     onSetOverlayVisible,
     onUpdateSettings,
     viewerSettings,
+    isVertical,
     togglePanel,
   ]);
 
@@ -319,17 +321,19 @@ export function ReaderToolbar({
         </h1>
 
         <div className="flex items-center gap-0.5">
-          <IconButton
-            label={autoPageTurnEnabled ? "停止自动播放" : "自动播放"}
-            aria-pressed={autoPageTurnEnabled}
-            onClick={onToggleAutoPageTurn}
-          >
-            {autoPageTurnEnabled ? (
-              <Pause className="size-5" weight="bold" />
-            ) : (
-              <Play className="size-5" weight="bold" />
-            )}
-          </IconButton>
+          {!isVertical && (
+            <IconButton
+              label={autoPageTurnEnabled ? "停止自动播放" : "自动播放"}
+              aria-pressed={autoPageTurnEnabled}
+              onClick={onToggleAutoPageTurn}
+            >
+              {autoPageTurnEnabled ? (
+                <Pause className="size-5" weight="bold" />
+              ) : (
+                <Play className="size-5" weight="bold" />
+              )}
+            </IconButton>
+          )}
 
           <IconButton
             label={fullscreen ? "退出全屏" : "全屏"}
@@ -375,6 +379,29 @@ export function ReaderToolbar({
         {openPanel === "settings" && (
           <Panel label="阅读设置" onClose={closePanel}>
             <div>
+              <div className="mb-1.5 text-xs font-medium text-kumo-subtle">
+                阅读模式
+              </div>
+              <SegmentGroup
+                value={readingMode}
+                onChange={(value) =>
+                  onUpdateSettings({
+                    readingMode: value as ReaderSettings["readingMode"],
+                  })
+                }
+                options={[
+                  { value: "paged", label: "翻页" },
+                  { value: "vertical", label: "条漫" },
+                ]}
+              />
+              {isVertical && (
+                <p className="mt-1.5 text-xs leading-relaxed text-kumo-subtle">
+                  纵向无缝连续滚动，滑动时自动加载后续页面。
+                </p>
+              )}
+            </div>
+
+            <div>
               <div className="flex items-center justify-between gap-3">
                 <span className="text-sm font-medium text-kumo-default">
                   开始阅读时自动全屏
@@ -390,76 +417,81 @@ export function ReaderToolbar({
               </p>
             </div>
 
-            <div>
-              <div className="mb-1.5 text-xs font-medium text-kumo-subtle">
-                阅读方向
-              </div>
-              <SegmentGroup
-                value={viewerSettings?.readingDirection ?? "rtl"}
-                onChange={(value) =>
-                  onUpdateSettings({
-                    readingDirection: value as "rtl" | "ltr",
-                  })
-                }
-                options={[
-                  { value: "rtl", label: "从右到左" },
-                  { value: "ltr", label: "从左到右" },
-                ]}
-              />
-            </div>
+            {!isVertical && (
+              <>
+                <div>
+                  <div className="mb-1.5 text-xs font-medium text-kumo-subtle">
+                    阅读方向
+                  </div>
+                  <SegmentGroup
+                    value={viewerSettings?.readingDirection ?? "rtl"}
+                    onChange={(value) =>
+                      onUpdateSettings({
+                        readingDirection: value as "rtl" | "ltr",
+                      })
+                    }
+                    options={[
+                      { value: "rtl", label: "从右到左" },
+                      { value: "ltr", label: "从左到右" },
+                    ]}
+                  />
+                </div>
 
-            <div>
-              <div className="mb-1.5 text-xs font-medium text-kumo-subtle">
-                翻页模式
-              </div>
-              <SegmentGroup
-                value={viewerSettings?.pageTurnMode ?? "single"}
-                onChange={(value) =>
-                  onUpdateSettings({
-                    pageTurnMode: value as "single" | "spread",
-                  })
-                }
-                options={[
-                  { value: "single", label: "单页" },
-                  { value: "spread", label: "双页" },
-                ]}
-              />
-            </div>
+                <div>
+                  <div className="mb-1.5 text-xs font-medium text-kumo-subtle">
+                    翻页模式
+                  </div>
+                  <SegmentGroup
+                    value={viewerSettings?.pageTurnMode ?? "single"}
+                    onChange={(value) =>
+                      onUpdateSettings({
+                        pageTurnMode: value as "single" | "spread",
+                      })
+                    }
+                    options={[
+                      { value: "single", label: "单页" },
+                      { value: "spread", label: "双页" },
+                    ]}
+                  />
+                </div>
 
-            <div className="flex items-center justify-between gap-3">
-              <span className="text-sm font-medium text-kumo-default">
-                显示封面页
-              </span>
-              <ToggleSwitch
-                label="显示封面页"
-                checked={viewerSettings?.hasCover ?? false}
-                disabled={!viewerSettings}
-                onCheckedChange={(checked) =>
-                  onUpdateSettings({ hasCover: checked })
-                }
-              />
-            </div>
+                <div className="flex items-center justify-between gap-3">
+                  <span className="text-sm font-medium text-kumo-default">
+                    显示封面页
+                  </span>
+                  <ToggleSwitch
+                    label="显示封面页"
+                    checked={viewerSettings?.hasCover ?? false}
+                    disabled={!viewerSettings}
+                    onCheckedChange={(checked) =>
+                      onUpdateSettings({ hasCover: checked })
+                    }
+                  />
+                </div>
 
-            <div className="flex items-center justify-between gap-3">
-              <span className="text-sm font-medium text-kumo-default">
-                自动翻页间隔
-              </span>
-              <Select
-                aria-label="自动翻页间隔"
-                value={String(intervalSeconds)}
-                onValueChange={(next) =>
-                  onUpdateSettings({
-                    autoPageTurnIntervalMs: Number(next ?? intervalSeconds) * 1000,
-                  })
-                }
-                disabled={!viewerSettings}
-                items={AUTO_TURN_SECONDS.map((seconds) => ({
-                  value: String(seconds),
-                  label: `${seconds} 秒`,
-                }))}
-                className="w-24"
-              />
-            </div>
+                <div className="flex items-center justify-between gap-3">
+                  <span className="text-sm font-medium text-kumo-default">
+                    自动翻页间隔
+                  </span>
+                  <Select
+                    aria-label="自动翻页间隔"
+                    value={String(intervalSeconds)}
+                    onValueChange={(next) =>
+                      onUpdateSettings({
+                        autoPageTurnIntervalMs:
+                          Number(next ?? intervalSeconds) * 1000,
+                      })
+                    }
+                    disabled={!viewerSettings}
+                    items={AUTO_TURN_SECONDS.map((seconds) => ({
+                      value: String(seconds),
+                      label: `${seconds} 秒`,
+                    }))}
+                    className="w-24"
+                  />
+                </div>
+              </>
+            )}
           </Panel>
         )}
 

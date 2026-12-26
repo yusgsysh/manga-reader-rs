@@ -5,6 +5,7 @@ import { ReaderToolbar } from "./ReaderToolbar";
 import type { ReaderSettings } from "../../domain/reader/readerSettings";
 
 const SETTINGS: ReaderSettings = {
+  readingMode: "paged",
   readingDirection: "rtl",
   pageTurnMode: "single",
   hasCover: true,
@@ -120,6 +121,14 @@ describe("ReaderToolbar keyboard map", () => {
     expect(onBack).toHaveBeenCalledTimes(1);
   });
 
+  it("C leaves the page mode alone in vertical strip mode", () => {
+    const { onUpdateSettings } = renderToolbar({
+      viewerSettings: { ...SETTINGS, readingMode: "vertical" },
+    });
+    fireEvent.keyDown(document.body, { key: "c" });
+    expect(onUpdateSettings).not.toHaveBeenCalled();
+  });
+
   it("swallows the removed N and O bindings", () => {
     const { onToggleFullscreen } = renderToolbar();
     for (const key of ["n", "N", "o", "O"]) {
@@ -146,5 +155,26 @@ describe("ReaderToolbar keyboard map", () => {
     expect(onUpdateSettings).not.toHaveBeenCalled();
     expect(onToggleFullscreen).not.toHaveBeenCalled();
     input.remove();
+  });
+});
+
+describe("ReaderToolbar reading mode", () => {
+  it("offers 条漫 in settings and switches mode through onUpdateSettings", () => {
+    const { onUpdateSettings } = renderToolbar();
+    fireEvent.click(screen.getByRole("button", { name: "阅读设置" }));
+    expect(screen.getByText("阅读模式")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "翻页" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "条漫" }));
+    expect(onUpdateSettings).toHaveBeenCalledWith({ readingMode: "vertical" });
+  });
+
+  it("hides paged-only controls and autoplay in vertical mode", () => {
+    renderToolbar({ viewerSettings: { ...SETTINGS, readingMode: "vertical" } });
+    expect(screen.queryByRole("button", { name: "自动播放" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "阅读设置" }));
+    expect(screen.getByText("阅读模式")).toBeTruthy();
+    expect(screen.queryByText("阅读方向")).toBeNull();
+    expect(screen.queryByText("翻页模式")).toBeNull();
+    expect(screen.getByText(/纵向无缝连续滚动/)).toBeTruthy();
   });
 });

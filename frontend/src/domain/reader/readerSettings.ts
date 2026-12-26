@@ -8,7 +8,14 @@
 
 import type { ViewerSettings } from "@yui540/comimi-react";
 
+/**
+ * `paged` delegates page turns to comimi; `vertical` is the long-strip /
+ * webtoon mode rendered by the app's own seamless vertical reader.
+ */
+export type ReadingMode = "paged" | "vertical";
+
 export interface ReaderSettings {
+  readingMode: ReadingMode;
   readingDirection: "rtl" | "ltr";
   pageTurnMode: "single" | "spread";
   hasCover: boolean;
@@ -16,14 +23,19 @@ export interface ReaderSettings {
 }
 
 export const DEFAULT_READER_SETTINGS: ReaderSettings = Object.freeze({
+  readingMode: "paged",
   readingDirection: "rtl",
   pageTurnMode: "single",
   hasCover: true,
   autoPageTurnIntervalMs: 5000,
 });
 
-export function pickReaderSettings(settings: ViewerSettings): ReaderSettings {
+export function pickReaderSettings(
+  settings: ViewerSettings,
+  readingMode: ReadingMode,
+): ReaderSettings {
   return {
+    readingMode,
     readingDirection: settings.readingDirection,
     pageTurnMode: settings.pageTurnMode,
     hasCover: settings.hasCover,
@@ -36,6 +48,7 @@ export function sameReaderSettings(
   b: ReaderSettings,
 ): boolean {
   return (
+    a.readingMode === b.readingMode &&
     a.readingDirection === b.readingDirection &&
     a.pageTurnMode === b.pageTurnMode &&
     a.hasCover === b.hasCover &&

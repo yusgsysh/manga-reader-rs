@@ -499,6 +499,12 @@ body {
   }
 }
 
+/* Vertical strip reader: hand scroll anchoring to the component so page-height
+ * corrections from newly resolved image aspect ratios are applied exactly once. */
+.reader-strip {
+  overflow-anchor: none;
+}
+
 /* Fill the reader viewport (hide the library's default 900x636 card chrome). */
 .reader-shell .comimi-root[data-layout="inline"] {
   width: 100%;
