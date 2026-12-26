@@ -18,9 +18,9 @@ Cargo feature `native-webp` links the `webp` crate; the Dockerfile's
 instead, omitting the native binding entirely. The runtime image needs no
 system libwebp packages or loader symlinks in either case.
 
-- `auto` and `libwebp` in a default build run the libwebp lossless (VP8L)
-  encode/decode round-trip self-test and log `WebP backend: libwebp` at info
-  level with `binding: webp`, library and architecture.
+- `auto` and `libwebp` in a default build run the libwebp encode/decode
+  round-trip self-test and log `WebP backend: libwebp` at info level with
+  `binding: webp`, library and architecture.
 - `libwebp` in a `pureonly` build fails startup with a non-zero exit code and
   an explanatory log.
 - `auto` in a `pureonly` build logs a warning `WebP backend: rust` with

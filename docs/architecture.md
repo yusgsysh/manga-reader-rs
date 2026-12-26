@@ -85,9 +85,8 @@ return a hit immediately and stream-fill on a miss.
 - WebP encode/decode runs on the codec resolved once at startup
   (`src/webpcodec.rs`): the `webp` crate binding statically links libwebp in
   default builds, while a `pureonly` build uses only the pure-Rust `image-webp`
-  codec (`auto`/`rust`). Cropped page thumbnails are encoded losslessly
-  (VP8L). A failed startup round trip is fatal; after startup the codec never
-  switches backends. See [reports/webp-simd.md](reports/webp-simd.md).
+  codec (`auto`/`rust`). A failed startup round trip is fatal; after startup
+  the codec never switches backends. See [reports/webp-simd.md](reports/webp-simd.md).
 
 ## Sync
 

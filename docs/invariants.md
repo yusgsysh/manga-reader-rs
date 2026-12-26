@@ -45,7 +45,7 @@ explicit counterexample above. Tests use a deterministic xorshift generator
 | Prefill | Archive-only mode reports one done per page (success or missing); a cache-mode missing page increments failed without double-counting done; crashed `running` jobs are requeued even without storage and then fail with `no storage configured`; ZIP entry names are single path segments safe for headers. | `prefill::tests`, `prefill_names_and_headers_are_single_segment_and_safe` |
 | Torrents | Sanitized torrent filenames always end in `.torrent`, stay non-empty, contain no path separators/control characters/quotes, and re-sanitizing is stable. | `torrent_filenames_cannot_escape_or_empty` |
 | Archive | Entries are written in page order regardless of concurrency; failed pages are omitted and listed in the trailing manifest; empty page lists yield a valid empty ZIP. | `archive::tests` |
-| WebP | One codec backend resolved at startup; native/pureonly selection, lossless VP8L encoding and round-trip semantics; failed self-test is fatal. | `webpcodec::tests`, CI native + pureonly jobs |
+| WebP | One codec backend resolved at startup; native/pureonly selection and quality/round-trip semantics; failed self-test is fatal. | `webpcodec::tests`, CI native + pureonly jobs |
 
 ## 3. Performance work (what "100×" becomes in practice)
 
