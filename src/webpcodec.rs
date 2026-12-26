@@ -8,7 +8,7 @@
 //! (which compiles out the native binding), because the backend is selected at
 //! compile time.
 //!
-//! Before serving, the selected backend is exercised with a real 8x8
+//! Before serving, the selected backend is exercised with a real 8x8 lossless
 //! encode/decode round trip containing a transparent pixel.
 
 use std::io::Cursor;
@@ -17,9 +17,9 @@ use image_webp::{ColorType, EncoderParams, WebPDecoder, WebPEncoder};
 #[cfg(all(feature = "native-webp", not(feature = "pureonly")))]
 use webp::{Decoder as NativeDecoder, Encoder as NativeEncoder};
 
-const DEFAULT_QUALITY: f32 = 75.0;
+const DEFAULT_EFFORT: f32 = 75.0;
 const SELF_TEST_SIZE: u32 = 8;
-const SELF_TEST_QUALITY: f32 = 80.0;
+const SELF_TEST_EFFORT: f32 = 80.0;
 
 /// Operator-facing `WEBP_BACKEND` setting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,26 +94,27 @@ impl WebpCodec {
         &self.status
     }
 
-    /// Encodes RGBA pixels as lossy WebP.
+    /// Encodes RGBA pixels as lossless WebP (VP8L), preserving every pixel.
     ///
-    /// Quality follows the Go wrapper: values at or below zero use the default
-    /// (75), and values above 100 are clamped to 100.
+    /// `effort` is the libwebp lossless compression effort; values at or below
+    /// zero use the default (75), and values above 100 are clamped to 100. The
+    /// pure-Rust backend ignores it.
     pub fn encode_rgba(
         &self,
         rgba: &[u8],
         width: u32,
         height: u32,
-        quality: f32,
+        effort: f32,
     ) -> Result<Vec<u8>, String> {
         validate_rgba_buffer(rgba, width, height)?;
-        let quality = normalize_quality(quality);
+        let effort = normalize_effort(effort);
 
         #[cfg(all(feature = "native-webp", not(feature = "pureonly")))]
         if self.status.backend == "libwebp" {
-            return encode_native(rgba, width, height, quality);
+            return encode_native(rgba, width, height, effort);
         }
 
-        encode_pure(rgba, width, height, quality)
+        encode_pure(rgba, width, height, effort)
     }
 
     /// Decodes a WebP image into RGBA pixels.
@@ -279,13 +280,13 @@ fn go_arch() -> &'static str {
     }
 }
 
-fn normalize_quality(quality: f32) -> f32 {
-    if !quality.is_finite() || quality <= 0.0 {
-        DEFAULT_QUALITY
-    } else if quality > 100.0 {
+fn normalize_effort(effort: f32) -> f32 {
+    if !effort.is_finite() || effort <= 0.0 {
+        DEFAULT_EFFORT
+    } else if effort > 100.0 {
         100.0
     } else {
-        quality
+        effort
     }
 }
 
@@ -318,10 +319,10 @@ fn apply_native_status(status: &mut Status) {
 }
 
 #[cfg(all(feature = "native-webp", not(feature = "pureonly")))]
-fn encode_native(rgba: &[u8], width: u32, height: u32, quality: f32) -> Result<Vec<u8>, String> {
+fn encode_native(rgba: &[u8], width: u32, height: u32, effort: f32) -> Result<Vec<u8>, String> {
     let encoder = NativeEncoder::from_rgba(rgba, width, height);
     let encoded = encoder
-        .encode_simple(false, quality)
+        .encode_simple(true, effort)
         .map_err(|err| format!("encode webp: libwebp returned {err:?}"))?;
     if encoded.is_empty() {
         return Err("encode webp: libwebp encoder returned no data".to_string());
@@ -385,7 +386,7 @@ fn decode_native(data: &[u8]) -> Result<DecodedImage, String> {
 #[cfg(all(feature = "native-webp", not(feature = "pureonly")))]
 fn self_test_native() -> Result<(), String> {
     let (rgba, size) = self_test_image();
-    let encoded = encode_native(&rgba, size, size, SELF_TEST_QUALITY)
+    let encoded = encode_native(&rgba, size, size, SELF_TEST_EFFORT)
         .map_err(|err| format!("encode: {err}"))?;
     if encoded.is_empty() {
         return Err("encode produced no data".to_string());
@@ -394,10 +395,9 @@ fn self_test_native() -> Result<(), String> {
     check_self_test_image(&decoded, size)
 }
 
-fn encode_pure(rgba: &[u8], width: u32, height: u32, quality: f32) -> Result<Vec<u8>, String> {
+fn encode_pure(rgba: &[u8], width: u32, height: u32, _effort: f32) -> Result<Vec<u8>, String> {
     let mut params = EncoderParams::default();
-    params.use_lossy = true;
-    params.lossy_quality = quality.round() as u8;
+    params.use_lossy = false;
 
     let mut out = Vec::new();
     let mut encoder = WebPEncoder::new(&mut out);
@@ -512,8 +512,8 @@ fn check_self_test_image(decoded: &DecodedImage, size: u32) -> Result<(), String
 #[cfg(any(not(all(feature = "native-webp", not(feature = "pureonly"))), test))]
 fn self_test_pure() -> Result<(), String> {
     let (rgba, size) = self_test_image();
-    let encoded = encode_pure(&rgba, size, size, SELF_TEST_QUALITY)
-        .map_err(|err| format!("encode: {err}"))?;
+    let encoded =
+        encode_pure(&rgba, size, size, SELF_TEST_EFFORT).map_err(|err| format!("encode: {err}"))?;
     if encoded.is_empty() {
         return Err("encode produced no data".to_string());
     }
@@ -560,11 +560,11 @@ mod tests {
     }
 
     #[test]
-    fn quality_clamping_matches_go() {
-        assert!((normalize_quality(0.0) - 75.0).abs() < f32::EPSILON);
-        assert!((normalize_quality(-10.0) - 75.0).abs() < f32::EPSILON);
-        assert!((normalize_quality(150.0) - 100.0).abs() < f32::EPSILON);
-        assert!((normalize_quality(80.0) - 80.0).abs() < f32::EPSILON);
+    fn effort_clamping_matches_go() {
+        assert!((normalize_effort(0.0) - 75.0).abs() < f32::EPSILON);
+        assert!((normalize_effort(-10.0) - 75.0).abs() < f32::EPSILON);
+        assert!((normalize_effort(150.0) - 100.0).abs() < f32::EPSILON);
+        assert!((normalize_effort(80.0) - 80.0).abs() < f32::EPSILON);
     }
 
     #[test]

@@ -339,7 +339,7 @@ async fn crop_decoded_sprite(
             &crop.rgba,
             crop.width,
             crop.height,
-            crate::imageproc::DEFAULT_CROP_QUALITY,
+            crate::imageproc::DEFAULT_CROP_EFFORT,
         )
     })
     .await

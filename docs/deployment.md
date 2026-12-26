@@ -92,8 +92,9 @@ is selected at compile time.
   `docker run --rm --entrypoint sh <image> -c 'apk info -e libwebp >/dev/null || echo static-libwebp'`.
 - Pure-Rust image: `docker build --build-arg PURE_WEBP_BUILD=1 -t manga-reader:pure .`;
   `WEBP_BACKEND=rust` (or `auto`) boots without the native binding.
-- Startup self-test: both codecs encode and decode an 8x8 image with alpha; a
-  failed round trip aborts startup instead of silently switching backends.
+- Startup self-test: both codecs losslessly encode (VP8L) and decode an 8x8
+  image with alpha; a failed round trip aborts startup instead of silently
+  switching backends.
 - Native does not mean a specific instruction set: libwebp dispatches to
   SSE2/SSE4.1/AVX2/NEON at runtime based on the build and CPU. Only the
   backend and the measured speedup are guaranteed.

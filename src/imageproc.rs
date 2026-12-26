@@ -5,8 +5,8 @@
 //! The sprite size cap is preserved so a small compressed header cannot be
 //! decoded into an unbounded bitmap.
 
-/// WebP quality used for cropped page thumbnails.
-pub const DEFAULT_CROP_QUALITY: f32 = 80.0;
+/// libwebp lossless compression effort used for cropped page thumbnails.
+pub const DEFAULT_CROP_EFFORT: f32 = 80.0;
 
 /// Maximum number of pixels allowed in a sprite sheet.
 ///

@@ -698,7 +698,7 @@ https://exhentai.org/?f_search=o%3A3d%24&advsearch=1&f_sto=on&f_spf=10&f_spt=200
 
 `GET /api/image/page-thumbnail`
 
-从 ExHentai 页面缩略图精灵图中裁出单张缩略图并返回 WebP。源站用一张大图（精灵图）承载多页缩略图，本接口在服务端解码、裁剪、重新编码。支持两种寻址方式：
+从 ExHentai 页面缩略图精灵图中裁出单张缩略图并返回 WebP。源站用一张大图（精灵图）承载多页缩略图，本接口在服务端解码、裁剪、无损重新编码为 WebP（VP8L）。支持两种寻址方式：
 
 - **直接裁剪**：`url` + `x`/`y`/`w`/`h`（前端从 `pages[].thumbnail` 取矩形）。
 - **按索引**：`id` + `token` + `index`（服务端抓取该页所属精灵图并裁剪，无需先请求 `/pages`）。
@@ -954,7 +954,7 @@ Cache-Control: private, max-age=86400, immutable
 
 **行为:**
 
-- **直接裁剪**：精灵图 MinIO read-through，Key 为 `sprite/<sha256(url)>`；裁剪结果持久化为 `crop/<sha256(url + x/y/w/h)>`，命中即直出，未命中才基于缓存精灵图裁剪一次并回写。同一精灵图的并发裁剪共享同一次解码，避免重复解码大图占用内存。
+- **直接裁剪**：精灵图 MinIO read-through，Key 为 `sprite/<sha256(url)>`；裁剪结果持久化为 `crop/<sha256(url + x/y/w/h)>`，命中即直出，未命中才基于缓存精灵图裁剪一次并无损编码回写。同一精灵图的并发裁剪共享同一次解码，避免重复解码大图占用内存。
 - **按索引**：几何优先取 `gallery_cache` 的 `pages[].thumbnail`；未命中时**订阅共享的 `/pages` 抓取流**（与上文 singleflight 合并同一条 walk），并发 index 请求共用一次上游抓取，walk 完成后自动把完整列表回填 `gallery_cache`。若 15 秒内 walk 尚未推进到该页，则回退为单页直抓（1~2 个文档），避免请求长时间挂起；图片本身仍走 MinIO read-through（sprite + 裁剪产物）。
 - **过期精灵图自愈（按索引）**：命中缓存的几何但 sprite 返回 404（URL 过期）时，整条按索引流程（`galleryID:token:index`）合并执行：① 整份刷新 `gallery_cache`（刷新 walk 会清除该会话的 PAGES fetch cache）；② 重新解析，若 sprite URL 未变，改用单页直抓绕过共享 walk 取新 URL，并按 index 回填；③ 重试一次。并发请求共享同一次刷新、直抓与图片下载，因此过期后首个请求即返回 200，而非 502。
 
